@@ -1,0 +1,49 @@
+{
+    "calibration_file_used": "homography_calibration.json",
+    "H_matrix": [
+        [
+            0.19490631224413513,
+            0.0049040332863783025,
+            -318.59737107798196
+        ],
+        [
+            -0.00532024774121382,
+            0.1950130729140037,
+            -96.86737325080193
+        ],
+        [
+            -2.5424507133310684e-06,
+            -2.9868385272128963e-06,
+            1.0
+        ]
+    ],
+    "camera_resolution": [
+        3840,
+        2160
+    ],
+    "validation_timestamp": "20260913_165340",
+    "number_of_regions": 2,
+    "global_statistics": {
+        "total_references": 114,
+        "mean_signed_error_mm": 0.16383391932437294,
+        "mae_mm": 0.1895653908712822,
+        "rmse_mm": 0.23973953366855308,
+        "max_abs_error_mm": 0.5481834411621094
+    },
+    "per_region_statistics": {
+        "CENTER": {
+            "samples": 76,
+            "mean_signed_error": 0.16328841761538856,
+            "mae": 0.1916928542287726,
+            "rmse": 0.24049830703369923,
+            "max_abs_error": 0.5235481262207031
+        },
+        "TOP_LEFT": {
+            "samples": 38,
+            "mean_signed_error": 0.1649249227423417,
+            "mae": 0.1853104641563014,
+            "rmse": 0.23821473640120366,
+            "max_abs_error": 0.5481834411621094
+        }
+    }
+}

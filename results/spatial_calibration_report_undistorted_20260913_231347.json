@@ -1,0 +1,79 @@
+{
+    "pipeline": "undistorted",
+    "validation_timestamp": "20260913_231347",
+    "source_csv": "results/spatial_calibration_validation_undistorted_20260913_231347.csv",
+    "calibration_file_used": "unknown",
+    "H_matrix": [
+        [
+            0.006587348022058431,
+            -0.11949790414761921,
+            205.30729236225685
+        ],
+        [
+            0.11801630675106502,
+            0.004672245518104767,
+            -90.95007521049249
+        ],
+        [
+            -1.0830774697872915e-07,
+            -1.2914850625621026e-05,
+            1.0
+        ]
+    ],
+    "camera_resolution": [
+        3840,
+        2160
+    ],
+    "number_of_regions": 6,
+    "global_statistics": {
+        "total_references": 359,
+        "mean_signed_error_mm": 0.04248004371409297,
+        "mae_mm": 0.09243347252975931,
+        "rmse_mm": 0.12081126349490426,
+        "max_abs_error_mm": 0.4539833068847656
+    },
+    "per_region_statistics": {
+        "TOP_RIGHT": {
+            "samples": 38,
+            "mean_signed_error": -0.025103117290296052,
+            "mae": 0.10923666703073602,
+            "rmse": 0.12549701038718508,
+            "max_abs_error": 0.2969779968261719
+        },
+        "BOTTOM_RIGHT": {
+            "samples": 38,
+            "mean_signed_error": 0.08721512242367394,
+            "mae": 0.09675748724686473,
+            "rmse": 0.12292321014465434,
+            "max_abs_error": 0.3290519714355469
+        },
+        "CUSTOM": {
+            "samples": 169,
+            "mean_signed_error": 0.04799363175792807,
+            "mae": 0.07660973001513961,
+            "rmse": 0.1011605053563416,
+            "max_abs_error": 0.34160614013671875
+        },
+        "CENTER": {
+            "samples": 38,
+            "mean_signed_error": 0.0774513043855366,
+            "mae": 0.11075722543816817,
+            "rmse": 0.15558342921794968,
+            "max_abs_error": 0.4539833068847656
+        },
+        "TOP_LEFT": {
+            "samples": 38,
+            "mean_signed_error": 0.0668786701403166,
+            "mae": 0.12126822220651727,
+            "rmse": 0.15784279266400897,
+            "max_abs_error": 0.41687774658203125
+        },
+        "BOTTOM_LEFT": {
+            "samples": 38,
+            "mean_signed_error": -0.018562718441611843,
+            "mae": 0.09452177348889802,
+            "rmse": 0.11133587756138741,
+            "max_abs_error": 0.22992324829101562
+        }
+    }
+}

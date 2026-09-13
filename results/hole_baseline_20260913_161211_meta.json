@@ -1,0 +1,29 @@
+{
+    "experiment": "hole_baseline_pixel",
+    "timestamp": "20260913_161211",
+    "camera_resolution": [
+        3840,
+        2160
+    ],
+    "method": "pixel",
+    "calibration_file": "homography_calibration.json",
+    "threshold_mode": "otsu",
+    "threshold_value": 127,
+    "invert": false,
+    "gaussian_kernel": 0,
+    "min_area": 500,
+    "max_area": 0,
+    "min_circularity": 0.5,
+    "rois": [
+        [
+            1549,
+            989,
+            74,
+            68
+        ]
+    ],
+    "n_holes": 1,
+    "reference_mm": null,
+    "n_samples_requested": 30,
+    "n_samples_collected": 30
+}

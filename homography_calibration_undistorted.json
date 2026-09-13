@@ -1,0 +1,53 @@
+{
+    "square_size_mm": 35.0,
+    "marker_size_mm": 20.0,
+    "pattern_size": [
+        5,
+        7
+    ],
+    "ransac_threshold_mm": 0.5,
+    "image_width": 3840,
+    "image_height": 2160,
+    "number_detected_corners": 24,
+    "number_final_inliers": 24,
+    "H": [
+        [
+            -0.0009371216508413901,
+            0.11725664916518866,
+            -36.421105764748816
+        ],
+        [
+            -0.11810709993889795,
+            -0.0023436880206346555,
+            359.765295817136
+        ],
+        [
+            -8.984685337618972e-07,
+            -1.2196152224999524e-05,
+            1.0
+        ]
+    ],
+    "calibration_metrics": {
+        "cross_validation": {
+            "valid_folds": 5,
+            "total_validation_points": 24,
+            "cv_mean_error_x_mm": 0.041928768157958984,
+            "cv_mean_error_y_mm": 0.06868696212768555,
+            "cv_mean_euclidean_error_mm": 0.0863269567489624,
+            "cv_rmse_mm": 0.09378243237733841,
+            "cv_max_error_mm": 0.1475287228822708,
+            "distance_mae_mm": 0.08195810765028,
+            "distance_rmse_mm": 0.09953302145004272,
+            "distance_max_error_mm": 0.2336578369140625
+        },
+        "fit_residual": {
+            "fit_mean_error_x_mm": 0.03776995465159416,
+            "fit_mean_error_y_mm": 0.05583763122558594,
+            "fit_max_error_mm": 0.13562050461769104,
+            "fit_mean_euclidean_error_mm": 0.07335730642080307,
+            "fit_rmse_mm": 0.08042634278535843
+        },
+        "is_undistorted": true,
+        "intrinsic_file": "camera_intrinsic_calibration.json"
+    }
+}

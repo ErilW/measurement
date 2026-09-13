@@ -1,0 +1,25 @@
+{
+    "pipeline": "undistorted",
+    "validation_timestamp": "20260913_211809",
+    "source_csv": "results/local_metric_validation_20260913_211809.csv",
+    "calibration_file_used": "unknown",
+    "H_matrix": [
+        [
+            -0.010849983878544663,
+            0.19399207226470508,
+            -190.03378780481705
+        ],
+        [
+            -0.19383723614604753,
+            -0.014058162937628372,
+            605.6205279108893
+        ],
+        [
+            -2.3594717363244894e-06,
+            -1.3804180449479175e-05,
+            1.0
+        ]
+    ],
+    "camera_resolution": null,
+    "per_region_statistics": {}
+}

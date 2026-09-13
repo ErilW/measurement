@@ -1,0 +1,37 @@
+{
+    "pipeline": "undistorted",
+    "validation_timestamp": "20260913_203301",
+    "source_csv": "results/local_metric_validation_20260913_203301.csv",
+    "calibration_file_used": "unknown",
+    "H_matrix": [
+        [
+            -0.010849983878544663,
+            0.19399207226470508,
+            -190.03378780481705
+        ],
+        [
+            -0.19383723614604753,
+            -0.014058162937628372,
+            605.6205279108893
+        ],
+        [
+            -2.3594717363244894e-06,
+            -1.3804180449479175e-05,
+            1.0
+        ]
+    ],
+    "camera_resolution": [
+        3840,
+        2160
+    ],
+    "number_of_regions": 1,
+    "per_region_statistics": {
+        "MEASUREMENT_AREA": {
+            "samples": 34,
+            "mean_signed_error": 0.0761109520407284,
+            "mae": 0.10595130920410156,
+            "rmse": 0.13935276595579155,
+            "max_abs_error": 0.3225975036621094
+        }
+    }
+}

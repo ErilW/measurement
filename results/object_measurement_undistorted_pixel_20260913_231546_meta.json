@@ -1,0 +1,36 @@
+{
+    "experiment": "hole_baseline_pixel",
+    "timestamp": "20260913_231546",
+    "camera_resolution": [
+        3840,
+        2160
+    ],
+    "pipeline": "undistorted",
+    "method": "pixel",
+    "calibration_file": "homography_calibration_undistorted.json",
+    "threshold_mode": "otsu",
+    "threshold_value": 127,
+    "invert": false,
+    "gaussian_kernel": 0,
+    "min_area": 500,
+    "max_area": 0,
+    "min_circularity": 0.5,
+    "rois": [
+        [
+            2082,
+            371,
+            101,
+            109
+        ],
+        [
+            1884,
+            493,
+            176,
+            169
+        ]
+    ],
+    "n_holes": 2,
+    "reference_mm": null,
+    "n_samples_requested": 30,
+    "n_samples_collected": 30
+}
