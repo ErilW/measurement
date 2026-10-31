@@ -6,9 +6,9 @@ from tkinter import filedialog, messagebox, ttk
 VALID_EXTENSIONS = {
     ".txt",
     ".py",
-    # ".json",
+    ".json",
     ".md",
-    # ".csv",
+    ".csv",
     ".js",
     ".ts",
     ".html",
@@ -21,7 +21,6 @@ VALID_EXTENSIONS = {
     ".yml",
     ".env",
 }
-
 
 class FolderToClipboardApp:
 

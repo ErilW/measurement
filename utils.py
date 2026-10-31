@@ -19,7 +19,7 @@ class CameraUI:
         chk_autofocus = tk.Checkbutton(self.root, text="Auto Focus", variable=self.autofocus_var, command=self.set_autofocus)
         chk_autofocus.pack(pady=5)
         
-        self.scale_focus = tk.Scale(self.root, from_=0, to=750, orient=tk.HORIZONTAL, label="Focus (Manual)", command=self.set_focus, length=300)
+        self.scale_focus = tk.Scale(self.root, from_=0, to=1000, orient=tk.HORIZONTAL, label="Focus (Manual)", command=self.set_focus, length=300)
         self.scale_focus.pack(pady=5)
         
         self.scale_brightness = tk.Scale(self.root, from_=-255, to=255, orient=tk.HORIZONTAL, label="Brightness", command=self.set_brightness, length=300)

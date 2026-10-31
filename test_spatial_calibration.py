@@ -201,6 +201,7 @@ def run_interactive_loop(calibrator, cam, static_frames, args, intrinsic=None):
             
         if key in region_map:
             region_name = region_map[key]
+            cv2.imwrite(f"./spatial_{region_name}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.png", frame)
             if corners is not None and len(corners) > 1:
                 pairs = calculate_pairwise_distances(corners, ids, calibrator.board, calibrator.H)
                 ts = datetime.datetime.now().isoformat()

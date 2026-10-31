@@ -648,7 +648,10 @@ def run_live(args, intrinsic=None):
             if not rois:
                 print("[WARNING] No ROIs. Press S to add.")
                 continue
-
+            
+            cv2.imwrite(f"./image_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png", frame)
+            print(f"Image saved: ./image_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+            
             last_fits = []
             for i, roi in enumerate(rois):
                 if args.method == "compare":
@@ -950,6 +953,8 @@ def run_static(args, intrinsic=None):
                 print("[WARNING] No ROIs. Press S to add.")
                 continue
 
+            cv2.imwrite(f"./image_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.png", frame)
+            print(f"Image saved: ./image_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
             last_fits = []
             for i, roi in enumerate(rois):
                 if args.method == "compare":

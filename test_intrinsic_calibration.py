@@ -6,6 +6,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from camera_intrinsic_calibration import IntrinsicCalibration
 from utils import CameraUI
+from datetime import datetime
 
 def run_intrinsic_calibration(square_size, marker_size, cols, rows):
     print("=== LIVE INTRINSIC CAMERA CALIBRATION ===")
@@ -73,7 +74,9 @@ def run_intrinsic_calibration(square_size, marker_size, cols, rows):
             
         elif key == 32: # SPACE
             if success and is_diverse:
+                timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
                 calibrator.commit_frame(corners, ids)
+                cv2.imwrite(f"./{len(calibrator.all_charuco_corners)}_{timestamp}.png", frame)
                 print(f"Captured frame {len(calibrator.all_charuco_corners)} ({len(corners)} corners)")
             elif not success:
                 print("Cannot capture: Board not detected.")
@@ -87,8 +90,8 @@ def run_intrinsic_calibration(square_size, marker_size, cols, rows):
                 print(f"Removed last capture. Total frames: {len(calibrator.all_charuco_corners)}")
                 
         elif key == ord('c'):
-            if len(calibrator.all_charuco_corners) < 5:
-                print("Need at least 5 frames to calibrate.")
+            if len(calibrator.all_charuco_corners) < 3:
+                print("Need at least 3 frames to calibrate.")
                 continue
                 
             print(f"\nCalibrating with {len(calibrator.all_charuco_corners)} frames...")
