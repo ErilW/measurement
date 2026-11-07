@@ -76,6 +76,21 @@ class GridSearchWorker(QThread):
                 self.error_occurred.emit("No holes registered on the active plate.")
                 return
 
+            reference_resolution = self.registration.get("reference_resolution")
+            try:
+                ref_w, ref_h = int(reference_resolution[0]), int(reference_resolution[1])
+            except (TypeError, ValueError, IndexError):
+                self.error_occurred.emit("Registration is missing valid reference_resolution.")
+                return
+
+            img_h, img_w = self.frame.shape[:2]
+            if (ref_w, ref_h) != (img_w, img_h):
+                self.error_occurred.emit(
+                    f"Registration reference is {ref_w}x{ref_h}, but live frame is "
+                    f"{img_w}x{img_h}. Grid search stopped to prevent invalid coordinate use."
+                )
+                return
+
             H = self.calib_profile.H
             scale_fallback = self.calib_profile.scale_mm_per_px
             prof_id = self.calib_profile.profile_id
@@ -173,7 +188,11 @@ class GridSearchWorker(QThread):
                             binary_crop = apply_binarization(gray_crop, method=bin_m)
 
                             # B. Best contour extraction
-                            best_cnt = find_best_hole_contour(binary_crop, min_area=30.0)
+                            best_cnt = find_best_hole_contour(
+                                binary_crop,
+                                min_area=30.0,
+                                expected_center=(gray_crop.shape[1] / 2.0, gray_crop.shape[0] / 2.0),
+                            )
 
                             measured_d_mm = 0.0
                             if best_cnt is not None:
@@ -193,9 +212,14 @@ class GridSearchWorker(QThread):
                                     if fit_res is not None:
                                         measured_d_mm = float(fit_res["diameter"])
 
-                            # Fallback if fit failed
-                            if measured_d_mm <= 0.0:
-                                measured_d_mm = hp["size_px"] * scale_fallback
+                            # A failed metrology fit is not a measured diameter.
+                            # Never substitute a registered reference-image pixel size.
+                            if not np.isfinite(measured_d_mm) or measured_d_mm <= 0.0:
+                                self.error_occurred.emit(
+                                    f"Measurement failed for hole {hp['id']}; "
+                                    "grid search aborted without a fallback result."
+                                )
+                                return
 
                             delta_d = measured_d_mm - nom
                             deltas.append(delta_d)
