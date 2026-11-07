@@ -871,13 +871,26 @@ class LivePage(QWidget):
     # ─────────────────────────────────────────────────────────────────
     def run_grid_search_experiment(self):
         """Start the background grid search worker across all checked algorithms."""
-        if self.latest_frame is None:
-            QMessageBox.warning(self, "No Live Feed", "Camera feed is not running.")
+        ready, reason = self._validate_inspection_prerequisites()
+        if not ready:
+            QMessageBox.warning(
+                self, "Grid Search Blocked",
+                reason + "\\n\\nNo grid runs were started."
+            )
             return
 
-        if not self.current_registration:
-            QMessageBox.warning(self, "No Plate", "Please load a Plate Registration JSON first.")
+        confirm = QMessageBox.question(
+            self,
+            "Confirm Registered Plate Pose",
+            "Is the same physical plate present, flat, and aligned in exactly the same "
+            "position and orientation as its saved registration image?\\n\\n"
+            "This is an operator confirmation, not automatic plate detection.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if confirm != QMessageBox.Yes:
             return
+        self.plate_pose_confirmed = True
 
         sel_bins = [name for name, chk in self.chk_bins.items() if chk.isChecked()]
         sel_subs = [name for name, chk in self.chk_subpixs.items() if chk.isChecked()]
