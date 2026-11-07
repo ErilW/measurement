@@ -1,4 +1,6 @@
 import uuid
+import hashlib
+import json
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, List
@@ -570,6 +572,21 @@ class LivePage(QWidget):
         profile_id = self.combo_calibration.currentData()
         return self.controller.calibration.load_profile(profile_id) if profile_id else None
 
+    @staticmethod
+    def _calibration_fingerprint(profile):
+        payload = {
+            "profile_id": profile.profile_id,
+            "height_label": profile.height_label,
+            "resolution_w": profile.resolution_w,
+            "resolution_h": profile.resolution_h,
+            "camera_matrix": profile.camera_matrix,
+            "dist_coeffs": profile.dist_coeffs,
+            "H": profile.H,
+            "coordinate_domain": getattr(profile, "coordinate_domain", "unknown"),
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
     def _on_calibration_selection_changed(self):
         self._update_live_telemetry_bar()
 
@@ -601,7 +618,9 @@ class LivePage(QWidget):
                 QMessageBox.Yes | QMessageBox.No)
             if answer != QMessageBox.Yes:
                 return
-        import json
+        self.current_registration["schema_version"] = max(
+            int(self.current_registration.get("schema_version", 1)), 5
+        )
         self.current_registration["calibration_profile_id"] = profile.profile_id
         self.current_registration["calibration_binding"] = {
             "profile_id": profile.profile_id,
@@ -609,6 +628,7 @@ class LivePage(QWidget):
             "resolution_w": profile.resolution_w,
             "resolution_h": profile.resolution_h,
             "coordinate_domain": profile.coordinate_domain,
+            "fingerprint": self._calibration_fingerprint(profile),
             "bound_at": datetime.now().isoformat(timespec="seconds"),
         }
         self.current_registration_path.write_text(
@@ -638,10 +658,26 @@ class LivePage(QWidget):
                 QMessageBox.critical(self, "Calibration Missing/Incomplete",
                     f"Bound profile '{profile_id}' is missing or does not contain K, D, and H.")
             return None
-        if getattr(profile, "coordinate_domain", "raw") != "undistorted":
+        if getattr(profile, "coordinate_domain", "unknown") != "undistorted":
             if show_error:
                 QMessageBox.critical(self, "Invalid Coordinate Domain",
                                      "Bound H must map undistorted image coordinates.")
+            return None
+        binding = self.current_registration.get("calibration_binding", {})
+        expected_fingerprint = binding.get("fingerprint")
+        if not expected_fingerprint or expected_fingerprint != self._calibration_fingerprint(profile):
+            if show_error:
+                QMessageBox.critical(
+                    self, "Calibration Binding Changed",
+                    "The bound calibration profile has changed since this program was bound. "
+                    "Select it and explicitly rebind the Registration JSON."
+                )
+            return None
+        ref_res = self.current_registration.get("reference_resolution")
+        if ref_res and tuple(ref_res) != (profile.resolution_w, profile.resolution_h):
+            if show_error:
+                QMessageBox.critical(self, "Registration Resolution Mismatch",
+                    "Registration reference resolution no longer matches its bound calibration.")
             return None
         frame_h, frame_w = self.latest_frame.shape[:2] if self.latest_frame is not None else (0, 0)
         if (frame_w, frame_h) != (profile.resolution_w, profile.resolution_h):
