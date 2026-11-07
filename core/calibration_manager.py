@@ -31,6 +31,7 @@ class CalibrationProfile:
     # Planar
     H: Optional[list] = None  # 3x3 nested list
     H_inv: Optional[list] = None
+    coordinate_domain: str = "undistorted"  # Pixel domain consumed by H
     planar_fit_rmse: float = 0.0
     planar_cv_rmse: float = 0.0
     planar_inliers: int = 0
