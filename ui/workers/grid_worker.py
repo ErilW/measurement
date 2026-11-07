@@ -100,8 +100,20 @@ class GridSearchWorker(QThread):
                 center = h_data.get("center", [img_w / 2.0, img_h / 2.0])
                 size_px = float(h_data.get("size", 100.0))
 
-                cx, cy = float(center[0]), float(center[1])
-                radius_px = max(20.0, size_px / 2.0)
+                raw_cx, raw_cy = float(center[0]), float(center[1])
+                raw_radius = max(10.0, size_px / 2.0)
+                K = np.asarray(self.calib_profile.camera_matrix, dtype=np.float64)
+                D = np.asarray(self.calib_profile.dist_coeffs, dtype=np.float64)
+                angles = np.linspace(0.0, 2.0 * np.pi, 16, endpoint=False)
+                raw_ring = np.column_stack((raw_cx + raw_radius * np.cos(angles),
+                                            raw_cy + raw_radius * np.sin(angles))).astype(np.float32).reshape(-1, 1, 2)
+                undistorted_ring = cv2.undistortPoints(raw_ring, K, D, P=K).reshape(-1, 2)
+                undistorted_center = cv2.undistortPoints(
+                    np.array([[[raw_cx, raw_cy]]], dtype=np.float32), K, D, P=K).reshape(2)
+                cx, cy = float(undistorted_center[0]), float(undistorted_center[1])
+                radius_px = max(10.0, float(np.mean(np.linalg.norm(
+                    undistorted_ring - undistorted_center.reshape(1, 2), axis=1))))
+                size_px = radius_px * 2.0
                 margin = int(radius_px * 1.5)
 
                 x1 = max(0, int(cx - margin))
