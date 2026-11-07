@@ -33,7 +33,13 @@ class IntrinsicCalibration:
         charuco_corners, charuco_ids, _, _ = self.charuco_detector.detectBoard(image)
         
         if charuco_corners is not None and len(charuco_corners) > 6:
-            # Subpixel refinement
+            # OpenCV 5 breaking change: detectBoard returns corners as (N, 2) and ids as (N,).
+            # drawDetectedCornersCharuco requires corners (N, 1, 2) and ids (N, 1) so that
+            # Mat::total() matches on both sides of the internal assertion.
+            charuco_corners = charuco_corners.reshape(-1, 1, 2).astype(np.float32)
+            charuco_ids = charuco_ids.reshape(-1, 1).astype(np.int32)
+
+            # Subpixel refinement (operates on (N, 1, 2) fine)
             gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if len(image.shape) == 3 else image
             criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 0.001)
             charuco_corners = cv2.cornerSubPix(gray, charuco_corners, (5, 5), (-1, -1), criteria)
