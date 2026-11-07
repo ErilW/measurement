@@ -913,8 +913,10 @@ class LivePage(QWidget):
         D = self.controller.calibration.get_D(prof)
         try:
             undistorted = cv2.undistort(self.latest_frame, K, D)
-        except Exception:
-            undistorted = self.latest_frame.copy()
+        except Exception as exc:
+            self._on_grid_cleanup()
+            QMessageBox.critical(self, "Undistortion Failed", str(exc))
+            return
 
         self.grid_worker = GridSearchWorker(
             frame=undistorted,
