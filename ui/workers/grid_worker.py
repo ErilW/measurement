@@ -92,7 +92,6 @@ class GridSearchWorker(QThread):
                 return
 
             H = self.calib_profile.H
-            scale_fallback = self.calib_profile.scale_mm_per_px
             prof_id = self.calib_profile.profile_id
             height_lbl = self.calib_profile.height_label
 
@@ -173,7 +172,10 @@ class GridSearchWorker(QThread):
                         for idx, hp in enumerate(hole_patches):
                             sr_crop = sr_crops[idx]
                             if sr_crop is None:
-                                continue
+                                self.error_occurred.emit(
+                                    f"SR processing failed for hole {hp['id']} ({model_name})."
+                                )
+                                return
 
                             x1, y1 = hp["x1"], hp["y1"]
                             nom = hp["nom"]
