@@ -1,11 +1,11 @@
 {
-    "autofocus": false,
-    "brightness": -255,
     "camera_id": 0,
-    "contrast": 141,
-    "exposure": -2,
-    "focus": 497,
-    "resolution_h": 1080,
-    "resolution_w": 1920,
-    "saturation": 0
+    "resolution_w": 3840,
+    "resolution_h": 2160,
+    "autofocus": 0,
+    "focus": 495,
+    "brightness": -255,
+    "contrast": 69,
+    "saturation": 0,
+    "exposure": -2
 }

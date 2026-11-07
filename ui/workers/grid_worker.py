@@ -317,3 +317,4 @@ class GridSearchWorker(QThread):
                         f"{r.tolerance_mm:.3f}",
                         h.status,
                     ])
+
