@@ -487,9 +487,32 @@ class LivePage(QWidget):
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
+            holes = data.get("holes")
+            ref_res = data.get("reference_resolution")
+            if not isinstance(holes, list) or not holes:
+                raise ValueError("Registration contains no registered holes.")
+            if not (
+                isinstance(ref_res, (list, tuple))
+                and len(ref_res) == 2
+                and int(ref_res[0]) > 0
+                and int(ref_res[1]) > 0
+            ):
+                raise ValueError("Registration is missing a valid reference_resolution.")
+            for index, hole in enumerate(holes, start=1):
+                center = hole.get("center")
+                size = float(hole.get("size", 0.0))
+                if (
+                    not isinstance(center, (list, tuple))
+                    or len(center) != 2
+                    or not all(np.isfinite(float(v)) for v in center)
+                    or not np.isfinite(size)
+                    or size <= 0
+                ):
+                    raise ValueError(f"Registration hole #{index} has invalid center/size.")
+
             self.current_registration = data
             pname = data.get("plate_name", Path(path).stem)
-            holes_count = len(data.get("holes", []))
+            holes_count = len(holes)
             self.lbl_plate_status.setText(f"✓ {pname} ({holes_count} holes)")
             self._update_live_telemetry_bar()
             self._update_grid_combinations_count()
@@ -498,6 +521,10 @@ class LivePage(QWidget):
                 f"Loaded registration '{pname}' with {holes_count} registered holes."
             )
         except Exception as exc:
+            self.current_registration = None
+            self.lbl_plate_status.setText("No valid plate loaded")
+            self._update_live_telemetry_bar()
+            self._update_grid_combinations_count()
             QMessageBox.critical(self, "Load Error", f"Failed to load registration:\n{exc}")
 
     def _refresh_models_list(self):
@@ -579,16 +606,60 @@ class LivePage(QWidget):
     # ─────────────────────────────────────────────────────────────────
     # Single Run Inspection
     # ─────────────────────────────────────────────────────────────────
+    def _validate_inspection_prerequisites(self):
+        """Fail closed unless registration and calibration match the acquired frame."""
+        if self.latest_frame is None or getattr(self.latest_frame, "ndim", 0) < 2:
+            return False, "Camera feed is not running."
+        if not isinstance(self.current_registration, dict):
+            return False, "Load a valid plate registration JSON first."
+        holes = self.current_registration.get("holes")
+        if not isinstance(holes, list) or not holes:
+            return False, "The loaded registration contains no registered holes."
+
+        resolution = self.current_registration.get("reference_resolution")
+        try:
+            ref_w, ref_h = int(resolution[0]), int(resolution[1])
+        except (TypeError, ValueError, IndexError):
+            return False, "Registration is missing a valid reference_resolution."
+
+        live_h, live_w = self.latest_frame.shape[:2]
+        configured_w = int(self.controller.camera_config.get("resolution_w", 0))
+        configured_h = int(self.controller.camera_config.get("resolution_h", 0))
+        if (ref_w, ref_h) != (live_w, live_h):
+            return False, (
+                f"Registration reference is {ref_w}x{ref_h}, but live frame is "
+                f"{live_w}x{live_h}. Re-register at this resolution. "
+                "Scaling saved coordinates is not a substitute for live plate localization."
+            )
+        if (configured_w, configured_h) != (live_w, live_h):
+            return False, (
+                f"Configured resolution is {configured_w}x{configured_h}, "
+                f"but acquired frame is {live_w}x{live_h}."
+            )
+
+        profile = self.controller.calibration.find_profile(
+            self.combo_height.currentText(), configured_w, configured_h
+        )
+        if profile is None:
+            return False, (
+                f"No calibration profile for {self.combo_height.currentText()} "
+                f"at {configured_w}x{configured_h}."
+            )
+        if (
+            self.controller.calibration.get_K(profile) is None
+            or self.controller.calibration.get_D(profile) is None
+            or self.controller.calibration.get_H(profile) is None
+        ):
+            return False, "Calibration profile is incomplete: K, D, and H are required."
+        return True, ""
+
     def inspect_current_frame(self):
         """Execute single metrology inspection run on the latest frame."""
-        if self.latest_frame is None:
-            QMessageBox.warning(self, "No Live Feed", "Camera feed is not running.")
-            return
-
-        if not self.current_registration:
+        ready, reason = self._validate_inspection_prerequisites()
+        if not ready:
             QMessageBox.warning(
-                self, "No Plate Registration",
-                "Please load a Plate Registration JSON first before inspecting."
+                self, "Inspection Blocked",
+                reason + "\n\nNo measurements were generated or saved."
             )
             return
 
@@ -659,7 +730,11 @@ class LivePage(QWidget):
                 gray_crop = sr_crop
 
             binary_crop = apply_binarization(gray_crop, method=bin_method)
-            best_cnt = find_best_hole_contour(binary_crop, min_area=30.0)
+            best_cnt = find_best_hole_contour(
+                binary_crop,
+                min_area=30.0,
+                expected_center=(gray_crop.shape[1] / 2.0, gray_crop.shape[0] / 2.0),
+            )
 
             measured_d_mm = 0.0
             if best_cnt is not None:
@@ -674,8 +749,13 @@ class LivePage(QWidget):
                     if fit_res is not None:
                         measured_d_mm = float(fit_res["diameter"])
 
-            if measured_d_mm <= 0.0:
-                measured_d_mm = size_px * prof.scale_mm_per_px
+            if not np.isfinite(measured_d_mm) or measured_d_mm <= 0.0:
+                QMessageBox.warning(
+                    self, "Measurement Failed",
+                    f"Could not extract a valid contour/circle measurement for {hid}. "
+                    "The inspection was aborted and no run was saved."
+                )
+                return
 
             delta_d = measured_d_mm - nom
             deltas.append(delta_d)
@@ -789,14 +869,18 @@ class LivePage(QWidget):
             QMessageBox.warning(self, "Checklist Incomplete", "Please select at least 1 Super-Resolution model.")
             return
 
+        ready, reason = self._validate_inspection_prerequisites()
+        if not ready:
+            QMessageBox.warning(
+                self, "Grid Search Blocked",
+                reason + "\n\nNo grid runs were started."
+            )
+            return
+
         ht = self.combo_height.currentText()
         w = int(self.controller.camera_config.get("resolution_w", 3840))
         h = int(self.controller.camera_config.get("resolution_h", 2160))
         prof = self.controller.calibration.find_profile(ht, w, h)
-        if prof is None:
-            QMessageBox.critical(self, "No Calibration", f"No calibration profile for {ht} at {w}x{h}.")
-            return
-
         self.btn_run_grid.setEnabled(False)
         self.btn_cancel_grid.setEnabled(True)
         self.progress_bar.setVisible(True)
