@@ -242,6 +242,7 @@ class CalibrationPage(QWidget):
         cur_h = int(self.controller.camera_config.get("resolution_h", 2160))
         self.lbl_cur_res.setText(f"{cur_w}×{cur_h}")
 
+        current_height = self.edit_height.text().strip() or "25cm"
         match_idx = -1
         for i, p in enumerate(profiles):
             has_k = "K:✓" if p.camera_matrix is not None else "K:✗"
@@ -249,16 +250,17 @@ class CalibrationPage(QWidget):
             scale_str = f"{p.scale_mm_per_px:.4f}mm/px" if p.scale_mm_per_px > 0 else ""
             label = f"{p.height_label} @ {p.resolution_w}x{p.resolution_h} ({has_k}, {has_h}) {scale_str}".strip()
             self.combo_profiles.addItem(label, p.profile_id)
-            if p.resolution_w == cur_w and p.resolution_h == cur_h and match_idx == -1:
+            if (p.height_label == current_height and p.resolution_w == cur_w
+                    and p.resolution_h == cur_h and match_idx == -1):
                 match_idx = i
 
         self.combo_profiles.addItem("+ Create New Profile", "NEW")
 
-        if profiles:
-            selected = match_idx if match_idx >= 0 else 0
-            self.combo_profiles.setCurrentIndex(selected)
-            self._load_profile_into_ui(profiles[selected])
+        if match_idx >= 0:
+            self.combo_profiles.setCurrentIndex(match_idx)
+            self._load_profile_into_ui(profiles[match_idx])
         else:
+            self.combo_profiles.setCurrentIndex(self.combo_profiles.count() - 1)
             self._create_new_profile()
 
         self.combo_profiles.blockSignals(False)
@@ -273,6 +275,20 @@ class CalibrationPage(QWidget):
             self._load_profile_into_ui(p)
 
     def _load_profile_into_ui(self, p: CalibrationProfile):
+        # Calibration state must never leak between profiles.
+        self._recreate_calibrators()
+        self.intrinsic_calib.all_charuco_corners.clear()
+        self.intrinsic_calib.all_charuco_ids.clear()
+        self.intrinsic_calib.image_size = (p.resolution_w, p.resolution_h)
+        self.planar_calib.image_width = p.resolution_w
+        self.planar_calib.image_height = p.resolution_h
+        self.planar_calib.H = None
+        self.planar_calib.H_inv = None
+        self.chk_undistort.blockSignals(True)
+        self.chk_undistort.setChecked(False)
+        self.chk_undistort.blockSignals(False)
+        self.undistort_active = False
+
         self.controller.set_active_profile(p)
         self.edit_height.setText(p.height_label)
         self.lbl_cur_res.setText(f"{p.resolution_w}×{p.resolution_h}")
@@ -285,7 +301,11 @@ class CalibrationPage(QWidget):
             self.chk_undistort.setEnabled(True)
             self.lbl_int_status.setText(f"✓ Intrinsic K, D loaded. RMS error: {p.intrinsic_rms:.4f} px.")
         else:
+            self.intrinsic_calib.camera_matrix = None
+            self.intrinsic_calib.dist_coeffs = None
+            self.intrinsic_calib.calibration_rms = None
             self.chk_undistort.setEnabled(False)
+            self.lbl_int_status.setText("Intrinsic K,D are not calibrated for this profile.")
 
         # Load H into planar calibrator
         if p.H is not None:
@@ -293,6 +313,14 @@ class CalibrationPage(QWidget):
             self.planar_calib.H_inv = np.array(p.H_inv, dtype=np.float64) if p.H_inv is not None else np.linalg.inv(self.planar_calib.H)
             self.lbl_planar_status.setText(f"✓ Planar H loaded. Scale: {p.scale_mm_per_px:.4f} mm/px.")
             self._update_planar_table(p)
+            self.lbl_planar_status.setText(
+                f"✓ Planar H loaded ({p.coordinate_domain}). RMSE: {p.planar_fit_rmse:.4f} mm."
+            )
+        else:
+            self.planar_calib.H = None
+            self.planar_calib.H_inv = None
+            self.table_planar.setRowCount(0)
+            self.lbl_planar_status.setText("Planar H is not calibrated for this profile.")
 
         self._update_profile_banner(p)
 
@@ -309,9 +337,18 @@ class CalibrationPage(QWidget):
         w = int(self.controller.camera_config.get("resolution_w", 3840))
         h = int(self.controller.camera_config.get("resolution_h", 2160))
         ht = self.edit_height.text().strip() or "25cm"
+        existing = self.controller.calibration.find_profile(ht, w, h)
+        if existing is not None:
+            self._load_profile_into_ui(existing)
+            self.lbl_int_status.setText("Existing profile loaded. Recalibrate only if intentionally required.")
+            return
+
         p = self.controller.calibration.new_profile(ht, w, h)
         self.controller.set_active_profile(p)
         self._recreate_calibrators()
+        self.intrinsic_calib.image_size = (w, h)
+        self.planar_calib.image_width = w
+        self.planar_calib.image_height = h
         self._update_profile_banner(p)
         self.lbl_int_status.setText("New profile created. Capture at least 5 views for 3D calibration.")
         self.lbl_planar_status.setText("Compute Planar H for this profile.")
@@ -458,13 +495,22 @@ class CalibrationPage(QWidget):
             QMessageBox.warning(self, "Camera", "Start camera first.")
             return
 
+        p = self.controller.active_profile
+        if p is None or p.camera_matrix is None or p.dist_coeffs is None:
+            QMessageBox.warning(self, "Intrinsic Calibration Required",
+                                "Calibrate K,D for this exact resolution profile before computing planar H.")
+            return
         frame = self.latest_frame.copy()
-        if self.undistort_active and self.intrinsic_calib and self.intrinsic_calib.camera_matrix is not None:
-            try:
-                frame = self.intrinsic_calib.undistort_image(frame)
-            except Exception:
-                pass
-
+        if (frame.shape[1], frame.shape[0]) != (p.resolution_w, p.resolution_h):
+            QMessageBox.critical(self, "Resolution Mismatch",
+                                 f"Profile is {p.resolution_w}×{p.resolution_h}, but live frame is {frame.shape[1]}×{frame.shape[0]}.")
+            return
+        try:
+            frame = cv2.undistort(frame, np.asarray(p.camera_matrix, dtype=np.float64),
+                                  np.asarray(p.dist_coeffs, dtype=np.float64))
+        except Exception as exc:
+            QMessageBox.critical(self, "Undistortion Failed", str(exc))
+            return
         corners, ids = self.planar_calib.detect_pattern(frame)
         if corners is None or len(corners) < 4:
             self.lbl_planar_status.setText("❌ ChArUco pattern not found on current frame.")
@@ -485,6 +531,7 @@ class CalibrationPage(QWidget):
             if p:
                 p.H = H.tolist()
                 p.H_inv = H_inv.tolist()
+                p.coordinate_domain = "undistorted"
                 p.planar_fit_rmse = float(metrics.get("fit_rmse_mm", 0.0))
                 p.planar_cv_rmse = float(cv_metrics.get("cv_rmse_mm", 0.0))
                 p.planar_inliers = int(self.planar_calib.number_final_inliers)
