@@ -11,6 +11,7 @@ from datetime import datetime
 
 import cv2
 import numpy as np
+from core.plate_detection import find_plate_roi, detect_plate_and_holes
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
@@ -233,134 +234,37 @@ class RegisterPage(QWidget):
         self.info_lbl.setText(f"✓ Loaded {Path(path).name} ({w}×{h} px). Click 'Detect Blobs'.")
 
     def _find_plate_roi(self, gray: np.ndarray):
-        """
-        Segment the dark metal plate silhouette on bright backlight background.
-        Distinguishes the real central square/rectangular plate from the dark room edges.
-        Returns (inner_mask, plate_contour, plate_bbox).
-        """
-        h, w = gray.shape[:2]
-        total_area = float(h * w)
-
-        # Blur to eliminate noise
-        blur = cv2.GaussianBlur(gray, (9, 9), 0)
-
-        # Threshold dark objects (plate is dark ~20-60, backlight is bright >150)
-        _, dark_binary = cv2.threshold(blur, 90, 255, cv2.THRESH_BINARY_INV)
-
-        cnts, _ = cv2.findContours(dark_binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if not cnts:
-            return None, None, None
-
-        # Filter candidate plates:
-        # 1. Area must be substantial (> 2% of total image) and not the entire image (< 75%)
-        # 2. Aspect ratio bw/bh must be reasonable for a workpiece plate (0.6 to 1.6)
-        # 3. Sort by aspect ratio proximity to 1.0 (square-ish workpiece plate)
-        candidates = []
-        for c in cnts:
-            a = cv2.contourArea(c)
-            if a < (0.02 * total_area) or a > (0.75 * total_area):
-                continue
-            x, y, bw, bh = cv2.boundingRect(c)
-            if bh <= 0:
-                continue
-            aspect = float(bw) / float(bh)
-            if 0.60 <= aspect <= 1.60:
-                aspect_score = abs(aspect - 1.0)
-                candidates.append((aspect_score, a, c, (x, y, bw, bh)))
-
-        if not candidates:
-            return None, None, None
-
-        # Select the candidate closest to square aspect ratio (~1.0)
-        candidates.sort(key=lambda item: item[0])
-        best_plate_cnt = candidates[0][2]
-        bbox = candidates[0][3]
-
-        # Build solid mask of the plate
-        mask = np.zeros((h, w), dtype=np.uint8)
-        cv2.drawContours(mask, [best_plate_cnt], -1, 255, -1)
-
-        # Erode mask (9x9 ellipse, 2 iterations) to completely eliminate outer plate edges
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
-        inner_mask = cv2.erode(mask, kernel, iterations=2)
-
-        return inner_mask, best_plate_cnt, bbox
+        return find_plate_roi(gray)
 
     def detect(self):
         if self.reference is None:
             QMessageBox.warning(self, "No Image", "Capture or load an image first.")
             return
 
-        gray = cv2.cvtColor(self.reference, cv2.COLOR_BGR2GRAY)
-        h, w = gray.shape[:2]
         min_area = float(self.spin_min_area.value())
         max_area = float(self.spin_max_area.value())
         restrict_to_plate = self.chk_restrict_plate.isChecked()
 
-        plate_mask = None
-        self.plate_contour = None
-
         if restrict_to_plate:
-            plate_mask, self.plate_contour, _bbox = self._find_plate_roi(gray)
-            if plate_mask is None:
-                self.info_lbl.setText("⚠ Could not automatically isolate dark plate silhouette. Detecting across full image...")
-
-        # ── Step 1: Detect holes using multi-threshold contour extraction inside plate ──
-        # Blur slightly to smooth edge quantization
-        blur = cv2.GaussianBlur(gray, (5, 5), 0)
-
-        # In backlit mode with plate mask:
-        # The plate interior is dark (~30-70), holes are bright (>120).
-        detected_candidates = []
-
-        if plate_mask is not None:
-            # Apply adaptive or multiple threshold levels to capture both small and large holes
-            # Level 1: Otsu on plate interior
-            plate_pixels = gray[plate_mask > 0]
-            if len(plate_pixels) > 0:
-                plate_median = np.median(plate_pixels)
-                thresh_val = max(90, int(plate_median + 40))
-            else:
-                thresh_val = 110
-
-            thresholds = [thresh_val, 128, 150]
-            contours_pool = []
-            for tv in thresholds:
-                _, binary = cv2.threshold(blur, tv, 255, cv2.THRESH_BINARY)
-                # Restrict strictly to plate interior!
-                binary_in_plate = cv2.bitwise_and(binary, binary, mask=plate_mask)
-                cnts, _ = cv2.findContours(binary_in_plate, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                for c in cnts:
-                    a = cv2.contourArea(c)
-                    if min_area <= a <= max_area:
-                        contours_pool.append(c)
-
-            # Deduplicate contours by center proximity (within 8 px)
-            unique_cnts = []
-            for c in contours_pool:
-                (cx, cy), radius = cv2.minEnclosingCircle(c)
-                if not any(np.hypot(cx - uc[0], cy - uc[1]) < 8.0 for uc in unique_cnts):
-                    unique_cnts.append((cx, cy, radius, c))
-
-            for cx, cy, radius, c in unique_cnts:
-                area = float(cv2.contourArea(c))
-                size = float(radius * 2.0)
-                detected_candidates.append({
-                    "center": [float(cx), float(cy)],
-                    "size": size,
-                    "radius": float(radius),
-                    "area": area,
-                    "contour": c,
-                    "nominal_mm": 10.0,
-                })
-
+            result = detect_plate_and_holes(self.reference, min_area, max_area)
+            self.plate_contour = result["plate_contour"]
+            if result["plate_mask"] is None:
+                self.info_lbl.setText(
+                    "Could not isolate the dark plate silhouette. "
+                    "Disable plate restriction only if full-frame detection is intended."
+                )
+                self.candidates = []
+                self._populate_table()
+                self._update_overlay()
+                return
+            detected_candidates = result["holes"]
         else:
-            # Fallback SimpleBlobDetector if plate isolation disabled
+            # Preserve the existing unrestricted SimpleBlobDetector behavior.
+            gray = cv2.cvtColor(self.reference, cv2.COLOR_BGR2GRAY)
             mode = self.combo_polarity.currentIndex()
             colors = [255] if mode == 0 else ([0] if mode == 1 else [255, 0])
-
             all_kps = []
-            for b_color in colors:
+            for blob_color in colors:
                 params = cv2.SimpleBlobDetector_Params()
                 params.minThreshold = 15
                 params.maxThreshold = 235
@@ -372,47 +276,43 @@ class RegisterPage(QWidget):
                 params.filterByConvexity = False
                 params.filterByInertia = False
                 params.filterByColor = True
-                params.blobColor = b_color
+                params.blobColor = blob_color
                 params.minDistBetweenBlobs = 10.0
-
-                detector = cv2.SimpleBlobDetector_create(params)
-                kps = detector.detect(gray)
-                all_kps.extend(kps)
+                all_kps.extend(cv2.SimpleBlobDetector_create(params).detect(gray))
 
             unique_kps = []
             for kp in all_kps:
-                if not any(np.hypot(kp.pt[0] - u.pt[0], kp.pt[1] - u.pt[1]) < 10.0 for u in unique_kps):
+                if not any(np.hypot(kp.pt[0] - u.pt[0], kp.pt[1] - u.pt[1]) < 10.0
+                           for u in unique_kps):
                     unique_kps.append(kp)
-
+            detected_candidates = []
             for kp in unique_kps:
-                cx, cy = float(kp.pt[0]), float(kp.pt[1])
-                size = float(kp.size)
-                radius = float(size / 2.0)
-                area = float(np.pi * radius * radius)
+                radius = float(kp.size / 2.0)
                 detected_candidates.append({
-                    "center": [cx, cy],
-                    "size": size,
-                    "radius": radius,
-                    "area": area,
-                    "contour": None,
-                    "nominal_mm": 10.0,
+                    "center": [float(kp.pt[0]), float(kp.pt[1])],
+                    "size": float(kp.size), "radius": radius,
+                    "area": float(np.pi * radius * radius), "contour": None,
                 })
 
-        # Sort top-to-bottom, left-to-right
-        detected_candidates.sort(key=lambda b: (round(b["center"][1] / 60.0), b["center"][0]))
-        for idx, b in enumerate(detected_candidates):
-            b["hole_id"] = f"H{idx + 1:02d}"
-            b["name"] = f"Hole_{idx + 1}"
+        for item in detected_candidates:
+            item["nominal_mm"] = 10.0
+        detected_candidates.sort(
+            key=lambda item: (round(item["center"][1] / 60.0), item["center"][0])
+        )
+        for idx, item in enumerate(detected_candidates):
+            item["hole_id"] = f"H{idx + 1:02d}"
+            item["name"] = f"Hole_{idx + 1}"
 
         self.candidates = detected_candidates
         self._populate_table()
         self.selected_index = 0 if self.candidates else -1
         self._update_overlay()
-
         if self.plate_contour is not None:
-            self.info_lbl.setText(f"✓ Isolated dark plate silhouette! Detected {len(self.candidates)} holes strictly on plate.")
+            self.info_lbl.setText(
+                f"Isolated dark plate silhouette; detected {len(self.candidates)} holes on plate."
+            )
         else:
-            self.info_lbl.setText(f"✓ Detected {len(self.candidates)} holes. Click on image or table to edit.")
+            self.info_lbl.setText(f"Detected {len(self.candidates)} holes.")
 
     def _populate_table(self):
         self.table.blockSignals(True)

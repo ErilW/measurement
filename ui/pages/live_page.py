@@ -27,6 +27,7 @@ from core.metrology_algorithms import (
     fit_circle_least_squares,
 )
 from ui.workers.grid_worker import GridSearchWorker
+from core.plate_detection import detect_plate_and_holes, map_reference_holes_to_live
 
 
 class LivePage(QWidget):
@@ -775,11 +776,59 @@ class LivePage(QWidget):
             QMessageBox.critical(self, "Invalid Calibration", str(exc))
             return
 
-        # Keep the frame in RAW coordinates so saved registration ROIs remain exact.
+        # Re-run the exact same plate silhouette + hole blob detector used by
+        # Register Plate. Never measure at stale absolute registration pixels.
         frame = self.latest_frame.copy()
         annotated = frame.copy()
         img_h, img_w = frame.shape[:2]
         holes = self.current_registration.get("holes", [])
+        detection = detect_plate_and_holes(frame, min_area=30.0, max_area=2000000.0)
+        if detection["plate_contour"] is None:
+            QMessageBox.warning(
+                self, "Plate Detection Failed",
+                "The live frame does not contain a valid dark plate silhouette. "
+                "No hole measurements were generated."
+            )
+            return
+
+        projected_centers = map_reference_holes_to_live(
+            self.current_registration, detection["plate_contour"]
+        )
+        if projected_centers is None or len(projected_centers) != len(holes):
+            QMessageBox.warning(
+                self, "Registration Matching Failed",
+                "The registration has no usable plate boundary polygon or its geometry "
+                "could not be mapped to the live plate. Re-register the plate."
+            )
+            return
+
+        live_blobs = detection["holes"]
+        # One-to-one matching: each live blob can satisfy at most one registered hole.
+        available = set(range(len(live_blobs)))
+        matched = {}
+        for index, expected in enumerate(projected_centers):
+            if not available:
+                matched[index] = None
+                continue
+            nearest = min(
+                available,
+                key=lambda j: float(np.hypot(
+                    live_blobs[j]["center"][0] - expected[0],
+                    live_blobs[j]["center"][1] - expected[1]
+                ))
+            )
+            expected_size = float(holes[index].get("size", live_blobs[nearest]["size"]))
+            match_limit = max(12.0, expected_size * 0.65)
+            distance = float(np.hypot(
+                live_blobs[nearest]["center"][0] - expected[0],
+                live_blobs[nearest]["center"][1] - expected[1]
+            ))
+            if distance <= match_limit:
+                matched[index] = live_blobs[nearest]
+                available.remove(nearest)
+            else:
+                matched[index] = None
+
         meas_list = []
         deltas = []
         invalid_count = 0
@@ -788,68 +837,68 @@ class LivePage(QWidget):
             hid = hole_data.get("hole_id", f"H{r+1:02d}")
             hname = hole_data.get("name", hid)
             nom = float(hole_data.get("nominal_mm", 10.0))
-            center = hole_data.get("center", [img_w / 2.0, img_h / 2.0])
-            size_px = float(hole_data.get("size", 100.0))
-
-            raw_cx, raw_cy = float(center[0]), float(center[1])
-            raw_radius = max(5.0, size_px / 2.0)
-            margin = max(12, int(np.ceil(raw_radius * 1.5)))
-
-            x1 = max(0, int(np.floor(raw_cx - margin)))
-            y1 = max(0, int(np.floor(raw_cy - margin)))
-            x2 = min(img_w, int(np.ceil(raw_cx + margin)))
-            y2 = min(img_h, int(np.ceil(raw_cy + margin)))
-
-            crop = frame[y1:y2, x1:x2]
+            blob = matched.get(r)
             measured_d_mm = 0.0
             valid_measurement = False
 
-            if crop.size and crop.shape[0] >= 10 and crop.shape[1] >= 10:
-                sr_scale = 1 if model_name == "RAW" else 4
-                try:
-                    sr_crop = self.controller.sr.apply_sr(crop, model_name)
-                    gray_crop = (
-                        cv2.cvtColor(sr_crop, cv2.COLOR_BGR2GRAY)
-                        if len(sr_crop.shape) == 3 else sr_crop
-                    )
-                    binary_crop = apply_binarization(gray_crop, method=bin_method)
-                    expected_center = (
-                        (raw_cx - x1) * sr_scale,
-                        (raw_cy - y1) * sr_scale,
-                    )
-                    best_cnt = find_best_hole_contour(
-                        binary_crop,
-                        min_area=30.0,
-                        expected_center=expected_center,
-                        expected_diameter=size_px * sr_scale,
-                    )
+            if blob is not None:
+                raw_cx, raw_cy = map(float, blob["center"])
+                size_px = float(blob["size"])
+                raw_radius = max(5.0, size_px / 2.0)
+                margin = max(12, int(np.ceil(raw_radius * 1.5)))
+                x1 = max(0, int(np.floor(raw_cx - margin)))
+                y1 = max(0, int(np.floor(raw_cy - margin)))
+                x2 = min(img_w, int(np.ceil(raw_cx + margin)))
+                y2 = min(img_h, int(np.ceil(raw_cy + margin)))
+                crop = frame[y1:y2, x1:x2]
 
-                    if best_cnt is not None:
-                        sub_pts = extract_subpixel_points(
-                            gray_crop, best_cnt, method=sub_method
+                if crop.size and crop.shape[0] >= 10 and crop.shape[1] >= 10:
+                    sr_scale = 1 if model_name == "RAW" else 4
+                    try:
+                        sr_crop = self.controller.sr.apply_sr(crop, model_name)
+                        gray_crop = (
+                            cv2.cvtColor(sr_crop, cv2.COLOR_BGR2GRAY)
+                            if len(sr_crop.shape) == 3 else sr_crop
                         )
-                        if len(sub_pts) >= 5:
-                            # SR crop -> RAW full-frame coordinates.
-                            raw_u = x1 + sub_pts[:, 0] / float(sr_scale)
-                            raw_v = y1 + sub_pts[:, 1] / float(sr_scale)
-                            pts_raw = np.column_stack([raw_u, raw_v]).astype(
-                                np.float32
-                            ).reshape(-1, 1, 2)
-
-                            # RAW pixels -> UNDISTORTED pixels -> metric plane (mm).
-                            pts_undistorted = cv2.undistortPoints(
-                                pts_raw, K, D, P=K
+                        binary_crop = apply_binarization(gray_crop, method=bin_method)
+                        expected_center = (
+                            (raw_cx - x1) * sr_scale,
+                            (raw_cy - y1) * sr_scale,
+                        )
+                        best_cnt = find_best_hole_contour(
+                            binary_crop,
+                            min_area=30.0,
+                            expected_center=expected_center,
+                            expected_diameter=size_px * sr_scale,
+                        )
+                        if best_cnt is not None:
+                            sub_pts = extract_subpixel_points(
+                                gray_crop, best_cnt, method=sub_method
                             )
-                            pts_mm = cv2.perspectiveTransform(
-                                pts_undistorted, H
-                            ).reshape(-1, 2)
-
-                            fit_res = fit_circle_least_squares(pts_mm)
-                            if fit_res is not None and np.isfinite(fit_res["diameter"]):
-                                measured_d_mm = float(fit_res["diameter"])
-                                valid_measurement = measured_d_mm > 0.0
-                except Exception as exc:
-                    print(f"[Inspection] {hid} failed: {exc}")
+                            if len(sub_pts) >= 5:
+                                raw_u = x1 + sub_pts[:, 0] / float(sr_scale)
+                                raw_v = y1 + sub_pts[:, 1] / float(sr_scale)
+                                pts_raw = np.column_stack([raw_u, raw_v]).astype(
+                                    np.float32
+                                ).reshape(-1, 1, 2)
+                                pts_undistorted = cv2.undistortPoints(
+                                    pts_raw, K, D, P=K
+                                )
+                                pts_mm = cv2.perspectiveTransform(
+                                    pts_undistorted, H
+                                ).reshape(-1, 2)
+                                fit_res = fit_circle_least_squares(pts_mm)
+                                if fit_res is not None and np.isfinite(fit_res["diameter"]):
+                                    measured_d_mm = float(fit_res["diameter"])
+                                    valid_measurement = measured_d_mm > 0.0
+                    except Exception as exc:
+                        print(f"[Inspection] {hid} failed: {exc}")
+            else:
+                # No blob matched this registered hole: do not run metrology on a
+                # stale or guessed ROI.
+                raw_cx, raw_cy = projected_centers[r]
+                size_px = float(hole_data.get("size", 0.0))
+                raw_radius = max(5.0, size_px / 2.0)
 
             if valid_measurement:
                 delta_d = measured_d_mm - nom
