@@ -35,6 +35,7 @@ class LivePage(QWidget):
         self.controller = controller
 
         self.current_registration = None
+        self.current_registration_path: Optional[Path] = None
         self.latest_frame = None
         self.last_annotated_frame = None
         self.grid_worker = None
@@ -135,12 +136,16 @@ class LivePage(QWidget):
         tb_layout.setSpacing(6)
 
         row_meta = QHBoxLayout()
-        row_meta.addWidget(QLabel("Height Profile:"))
-        self.combo_height = QComboBox()
-        self.combo_height.currentIndexChanged.connect(self._on_height_changed)
-        row_meta.addWidget(self.combo_height, 1)
+        row_meta.addWidget(QLabel("Program Calibration:"))
+        self.combo_calibration = QComboBox()
+        self.combo_calibration.currentIndexChanged.connect(self._on_calibration_selection_changed)
+        row_meta.addWidget(self.combo_calibration, 1)
+        self.btn_bind_calibration = QPushButton("Bind to Program")
+        self.btn_bind_calibration.setObjectName("secondary")
+        self.btn_bind_calibration.clicked.connect(self._bind_calibration_to_registration)
+        row_meta.addWidget(self.btn_bind_calibration)
 
-        row_meta.addWidget(QLabel("Res:"))
+        row_meta.addWidget(QLabel("Camera Res:"))
         self.lbl_active_res = QLabel("3840×2160")
         self.lbl_active_res.setStyleSheet("font-weight:700;color:#1D4ED8;")
         row_meta.addWidget(self.lbl_active_res)
@@ -444,7 +449,7 @@ class LivePage(QWidget):
 
         # Initial populate
         self._refresh_models_list()
-        self._refresh_height_profiles()
+        self._refresh_calibration_profiles()
 
     def _set_checklist_group(self, chk_dict: Dict[str, QCheckBox], state: bool):
         for chk in chk_dict.values():
@@ -488,9 +493,15 @@ class LivePage(QWidget):
             with open(path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
             self.current_registration = data
+            self.current_registration_path = Path(path)
+            self._refresh_calibration_profiles()
             pname = data.get("plate_name", Path(path).stem)
             holes_count = len(data.get("holes", []))
-            self.lbl_plate_status.setText(f"✓ {pname} ({holes_count} holes)")
+            binding_id = data.get("calibration_profile_id")
+            bound = self.controller.calibration.load_profile(binding_id) if binding_id else None
+            binding_text = (f"Locked: {bound.height_label} @ {bound.resolution_w}×{bound.resolution_h}"
+                            if bound else ("INVALID calibration binding" if binding_id else "Calibration not bound"))
+            self.lbl_plate_status.setText(f"✓ {pname} ({holes_count} holes) | {binding_text}")
             self._update_live_telemetry_bar()
             self._update_grid_combinations_count()
             QMessageBox.information(
@@ -525,32 +536,134 @@ class LivePage(QWidget):
 
         self._update_grid_combinations_count()
 
-    def _refresh_height_profiles(self):
-        self.combo_height.blockSignals(True)
-        self.combo_height.clear()
-        profiles = self.controller.calibration.list_profiles()
-        heights = sorted(list(set(p.height_label for p in profiles)))
-        if not heights:
-            heights = ["25cm", "30cm", "default"]
-        self.combo_height.addItems(heights)
-        self.combo_height.blockSignals(False)
+    def _refresh_calibration_profiles(self):
+        binding_id = self.current_registration.get("calibration_profile_id") if self.current_registration else None
+        self.combo_calibration.blockSignals(True)
+        self.combo_calibration.clear()
+        for profile in self.controller.calibration.list_profiles():
+            label = (f"{profile.height_label} @ {profile.resolution_w}×{profile.resolution_h} "
+                     f"[K:{'✓' if profile.camera_matrix is not None else '✗'}, "
+                     f"H:{'✓' if profile.H is not None else '✗'}] ({profile.profile_id})")
+            self.combo_calibration.addItem(label, profile.profile_id)
+        idx = self.combo_calibration.findData(binding_id) if binding_id else -1
+        if idx >= 0:
+            self.combo_calibration.setCurrentIndex(idx)
+        self.combo_calibration.blockSignals(False)
+        self._sync_program_calibration_state()
+
+    def _sync_program_calibration_state(self):
+        binding_id = self.current_registration.get("calibration_profile_id") if self.current_registration else None
+        if binding_id:
+            idx = self.combo_calibration.findData(binding_id)
+            if idx >= 0:
+                self.combo_calibration.blockSignals(True)
+                self.combo_calibration.setCurrentIndex(idx)
+                self.combo_calibration.blockSignals(False)
+                self.btn_bind_calibration.setText("Rebind Program")
+            else:
+                self.btn_bind_calibration.setText("Repair Binding")
+        else:
+            self.btn_bind_calibration.setText("Bind to Program")
         self._update_active_calibration()
 
-    def _update_active_calibration(self):
-        w = int(self.controller.camera_config.get("resolution_w", 3840))
-        h = int(self.controller.camera_config.get("resolution_h", 2160))
-        self.lbl_active_res.setText(f"{w}×{h}")
-        ht = self.combo_height.currentText()
+    def _selected_calibration_profile(self):
+        profile_id = self.combo_calibration.currentData()
+        return self.controller.calibration.load_profile(profile_id) if profile_id else None
 
-        prof = self.controller.calibration.find_profile(ht, w, h)
-        self.controller.set_active_profile(prof)
+    def _on_calibration_selection_changed(self):
+        self._update_live_telemetry_bar()
+
+    def _bind_calibration_to_registration(self):
+        if not self.current_registration or self.current_registration_path is None:
+            QMessageBox.warning(self, "No Program", "Load a Registration JSON first.")
+            return
+        profile = self._selected_calibration_profile()
+        if profile is None:
+            QMessageBox.warning(self, "No Calibration", "Select a calibration profile.")
+            return
+        if profile.camera_matrix is None or profile.dist_coeffs is None or profile.H is None:
+            QMessageBox.critical(self, "Incomplete Calibration", "Selected profile must contain K, D, and H.")
+            return
+        if getattr(profile, "coordinate_domain", "raw") != "undistorted":
+            QMessageBox.critical(self, "Coordinate Domain Mismatch",
+                                 "Selected H must map undistorted image coordinates.")
+            return
+        ref_res = self.current_registration.get("reference_resolution")
+        if ref_res and tuple(ref_res) != (profile.resolution_w, profile.resolution_h):
+            QMessageBox.critical(self, "Registration Resolution Mismatch",
+                f"Registration reference is {ref_res[0]}×{ref_res[1]}, but calibration is "
+                f"{profile.resolution_w}×{profile.resolution_h}. Re-register at the target resolution.")
+            return
+        old_id = self.current_registration.get("calibration_profile_id")
+        if old_id and old_id != profile.profile_id:
+            answer = QMessageBox.question(self, "Rebind Program Calibration",
+                "This Registration JSON is already bound to another calibration. Replace the binding?",
+                QMessageBox.Yes | QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                return
+        import json
+        self.current_registration["calibration_profile_id"] = profile.profile_id
+        self.current_registration["calibration_binding"] = {
+            "profile_id": profile.profile_id,
+            "height_label": profile.height_label,
+            "resolution_w": profile.resolution_w,
+            "resolution_h": profile.resolution_h,
+            "coordinate_domain": profile.coordinate_domain,
+            "bound_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        self.current_registration_path.write_text(
+            json.dumps(self.current_registration, indent=2), encoding="utf-8")
+        self.controller.set_active_profile(profile)
+        self.lbl_plate_status.setText(
+            f"{self.current_registration.get('plate_name', self.current_registration_path.stem)} | "
+            f"Locked: {profile.height_label} @ {profile.resolution_w}×{profile.resolution_h}")
+        self._update_live_telemetry_bar()
+        QMessageBox.information(self, "Calibration Bound",
+                                f"Registration JSON is now bound to profile {profile.profile_id}.")
+
+    def _get_program_calibration(self, show_error=True):
+        if not self.current_registration:
+            if show_error:
+                QMessageBox.warning(self, "No Program", "Load a Registration JSON first.")
+            return None
+        profile_id = self.current_registration.get("calibration_profile_id")
+        if not profile_id:
+            if show_error:
+                QMessageBox.critical(self, "Calibration Not Bound",
+                    "Select a calibration profile and click 'Bind to Program' before inspection.")
+            return None
+        profile = self.controller.calibration.load_profile(profile_id)
+        if profile is None or profile.camera_matrix is None or profile.dist_coeffs is None or profile.H is None:
+            if show_error:
+                QMessageBox.critical(self, "Calibration Missing/Incomplete",
+                    f"Bound profile '{profile_id}' is missing or does not contain K, D, and H.")
+            return None
+        if getattr(profile, "coordinate_domain", "raw") != "undistorted":
+            if show_error:
+                QMessageBox.critical(self, "Invalid Coordinate Domain",
+                                     "Bound H must map undistorted image coordinates.")
+            return None
+        frame_h, frame_w = self.latest_frame.shape[:2] if self.latest_frame is not None else (0, 0)
+        if (frame_w, frame_h) != (profile.resolution_w, profile.resolution_h):
+            if show_error:
+                QMessageBox.critical(self, "Camera / Calibration Mismatch",
+                    f"Program is locked to {profile.resolution_w}×{profile.resolution_h}, "
+                    f"but actual frame is {frame_w}×{frame_h}.")
+            return None
+        self.controller.set_active_profile(profile)
+        return profile
+
+    def _update_active_calibration(self):
+        if self.latest_frame is not None:
+            h, w = self.latest_frame.shape[:2]
+        else:
+            w = int(self.controller.camera_config.get("resolution_w", 3840))
+            h = int(self.controller.camera_config.get("resolution_h", 2160))
+        self.lbl_active_res.setText(f"{w}×{h}")
         self._update_live_telemetry_bar()
 
     def _on_model_changed(self):
         self._update_live_telemetry_bar()
-
-    def _on_height_changed(self):
-        self._update_active_calibration()
 
     def _update_live_telemetry_bar(self):
         if self.current_registration:
@@ -565,13 +678,12 @@ class LivePage(QWidget):
         model_name = self.combo_model.currentText() or "RAW"
         self.lbl_tele_model.setText(f"SR Model: {model_name}")
 
-        prof = self.controller.get_active_profile()
+        profile_id = self.current_registration.get("calibration_profile_id") if self.current_registration else None
+        prof = self.controller.calibration.load_profile(profile_id) if profile_id else None
         if prof is not None:
-            self.lbl_tele_calib.setText(
-                f"Calib: {prof.height_label} ({prof.scale_mm_per_px:.4f} mm/px)"
-            )
+            self.lbl_tele_calib.setText(f"Calib: LOCKED {prof.height_label} @ {prof.resolution_w}×{prof.resolution_h}")
         else:
-            self.lbl_tele_calib.setText("Calib: ⚠ No Profile Matched")
+            self.lbl_tele_calib.setText("Calib: ⚠ Program not bound")
 
         tol = self.spin_tolerance.value()
         self.lbl_tele_tol.setText(f"Tol: ±{tol:.3f} mm")
@@ -595,33 +707,19 @@ class LivePage(QWidget):
         model_name = self.combo_model.currentText()
         bin_method = self.combo_single_bin.currentText()
         sub_method = self.combo_single_subpix.currentText()
-        ht = self.combo_height.currentText()
         tolerance = self.spin_tolerance.value()
-
-        w = int(self.controller.camera_config.get("resolution_w", 3840))
-        h = int(self.controller.camera_config.get("resolution_h", 2160))
-
-        prof = self.controller.calibration.find_profile(ht, w, h)
+        prof = self._get_program_calibration()
         if prof is None:
-            msg = (
-                f"❌ No valid calibration profile found for height '{ht}' and resolution {w}×{h}!\n\n"
-                "Please open the 'Calibration' page and perform calibration for this profile."
-            )
-            QMessageBox.critical(self, "Calibration Missing", msg)
             return
-
-        self.controller.set_active_profile(prof)
         K = self.controller.calibration.get_K(prof)
         D = self.controller.calibration.get_D(prof)
         H = self.controller.calibration.get_H(prof)
-
         frame = self.latest_frame.copy()
-
-        # Undistort frame
         try:
             undistorted = cv2.undistort(frame, K, D)
-        except Exception:
-            undistorted = frame.copy()
+        except Exception as exc:
+            QMessageBox.critical(self, "Undistortion Failed", str(exc))
+            return
 
         holes = self.current_registration.get("holes", [])
         annotated = undistorted.copy()
@@ -637,8 +735,17 @@ class LivePage(QWidget):
             center = hole_data.get("center", [img_w / 2.0, img_h / 2.0])
             size_px = float(hole_data.get("size", 100.0))
 
-            cx, cy = float(center[0]), float(center[1])
-            radius_px = max(20.0, size_px / 2.0)
+            raw_cx, raw_cy = float(center[0]), float(center[1])
+            raw_radius = max(10.0, size_px / 2.0)
+            angles = np.linspace(0.0, 2.0 * np.pi, 16, endpoint=False)
+            raw_ring = np.column_stack((raw_cx + raw_radius * np.cos(angles),
+                                        raw_cy + raw_radius * np.sin(angles))).astype(np.float32).reshape(-1, 1, 2)
+            undistorted_ring = cv2.undistortPoints(raw_ring, K, D, P=K).reshape(-1, 2)
+            undistorted_center = cv2.undistortPoints(
+                np.array([[[raw_cx, raw_cy]]], dtype=np.float32), K, D, P=K).reshape(2)
+            cx, cy = float(undistorted_center[0]), float(undistorted_center[1])
+            radius_px = max(10.0, float(np.mean(np.linalg.norm(
+                undistorted_ring - undistorted_center.reshape(1, 2), axis=1))))
             margin = int(radius_px * 1.5)
 
             x1 = max(0, int(cx - margin))
@@ -747,7 +854,7 @@ class LivePage(QWidget):
             binarization_method=bin_method,
             subpixel_method=sub_method,
             resolution=f"{w}x{h}",
-            height_profile=ht,
+            height_profile=prof.height_label,
             calibration_profile_id=prof.profile_id,
             tolerance_mm=tolerance,
             holes=meas_list,
@@ -789,12 +896,8 @@ class LivePage(QWidget):
             QMessageBox.warning(self, "Checklist Incomplete", "Please select at least 1 Super-Resolution model.")
             return
 
-        ht = self.combo_height.currentText()
-        w = int(self.controller.camera_config.get("resolution_w", 3840))
-        h = int(self.controller.camera_config.get("resolution_h", 2160))
-        prof = self.controller.calibration.find_profile(ht, w, h)
+        prof = self._get_program_calibration()
         if prof is None:
-            QMessageBox.critical(self, "No Calibration", f"No calibration profile for {ht} at {w}x{h}.")
             return
 
         self.btn_run_grid.setEnabled(False)
@@ -1023,7 +1126,7 @@ class LivePage(QWidget):
 
     def on_activated(self):
         self._refresh_models_list()
-        self._refresh_height_profiles()
+        self._refresh_calibration_profiles()
         self._refresh_history_filters()
         self._update_live_telemetry_bar()
         self.last_annotated_frame = None
