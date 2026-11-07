@@ -76,39 +76,29 @@ class GridSearchWorker(QThread):
                 self.error_occurred.emit("No holes registered on the active plate.")
                 return
 
-            # CalibrationProfile stores H as a JSON-serializable Python list.
-            # OpenCV perspectiveTransform requires a NumPy 3x3 matrix.
             if self.calib_profile.H is None:
                 raise ValueError(
                     f"Bound calibration profile '{self.calib_profile.profile_id}' has no homography (H)."
                 )
-            try:
-                H = np.asarray(self.calib_profile.H, dtype=np.float64).reshape(3, 3)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"Bound calibration profile '{self.calib_profile.profile_id}' has an invalid homography: {exc}"
-                ) from exc
+            H = np.asarray(self.calib_profile.H, dtype=np.float64).reshape(3, 3)
+            K = np.asarray(self.calib_profile.camera_matrix, dtype=np.float64).reshape(3, 3)
+            D = np.asarray(self.calib_profile.dist_coeffs, dtype=np.float64).reshape(-1)
+            if not (np.isfinite(H).all() and np.isfinite(K).all() and np.isfinite(D).all()):
+                raise ValueError("Bound calibration contains non-finite K, D, or H values.")
 
-            if not np.isfinite(H).all():
-                raise ValueError(
-                    f"Bound calibration profile '{self.calib_profile.profile_id}' contains non-finite homography values."
-                )
-
-            scale_fallback = self.calib_profile.scale_mm_per_px
             prof_id = self.calib_profile.profile_id
             height_lbl = self.calib_profile.height_label
-
             plate_id = self.registration.get("registration_id", "PLATE_01")
             plate_name = self.registration.get("plate_name", plate_id)
 
+            # Registration centers/sizes are RAW camera pixels. Crop in RAW
+            # coordinates; undistort extracted edge points only before H.
             img_h, img_w = self.frame.shape[:2]
             res_str = f"{img_w}x{img_h}"
 
-            # Prepare timestamped grid search CSV export
             timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
             grid_csv_path = self.storage.results_dir / f"grid_search_{timestamp_str}.csv"
 
-            # Pre-crop hole bounding boxes from undistorted frame
             hole_patches = []
             for r, h_data in enumerate(holes):
                 hid = h_data.get("hole_id", f"H{r+1:02d}")
@@ -116,58 +106,43 @@ class GridSearchWorker(QThread):
                 nom = float(h_data.get("nominal_mm", 10.0))
                 center = h_data.get("center", [img_w / 2.0, img_h / 2.0])
                 size_px = float(h_data.get("size", 100.0))
-
                 raw_cx, raw_cy = float(center[0]), float(center[1])
-                raw_radius = max(10.0, size_px / 2.0)
-                K = np.asarray(self.calib_profile.camera_matrix, dtype=np.float64)
-                D = np.asarray(self.calib_profile.dist_coeffs, dtype=np.float64)
-                angles = np.linspace(0.0, 2.0 * np.pi, 16, endpoint=False)
-                raw_ring = np.column_stack((raw_cx + raw_radius * np.cos(angles),
-                                            raw_cy + raw_radius * np.sin(angles))).astype(np.float32).reshape(-1, 1, 2)
-                undistorted_ring = cv2.undistortPoints(raw_ring, K, D, P=K).reshape(-1, 2)
-                undistorted_center = cv2.undistortPoints(
-                    np.array([[[raw_cx, raw_cy]]], dtype=np.float32), K, D, P=K).reshape(2)
-                cx, cy = float(undistorted_center[0]), float(undistorted_center[1])
-                radius_px = max(10.0, float(np.mean(np.linalg.norm(
-                    undistorted_ring - undistorted_center.reshape(1, 2), axis=1))))
-                size_px = radius_px * 2.0
-                margin = int(radius_px * 1.5)
+                raw_radius = max(5.0, size_px / 2.0)
+                margin = max(12, int(np.ceil(raw_radius * 1.5)))
 
-                x1 = max(0, int(cx - margin))
-                y1 = max(0, int(cy - margin))
-                x2 = min(img_w, int(cx + margin))
-                y2 = min(img_h, int(cy + margin))
-
+                x1 = max(0, int(np.floor(raw_cx - margin)))
+                y1 = max(0, int(np.floor(raw_cy - margin)))
+                x2 = min(img_w, int(np.ceil(raw_cx + margin)))
+                y2 = min(img_h, int(np.ceil(raw_cy + margin)))
                 crop = self.frame[y1:y2, x1:x2]
+
                 hole_patches.append({
                     "id": hid,
                     "name": hname,
                     "nom": nom,
-                    "cx": cx,
-                    "cy": cy,
+                    "cx": raw_cx,
+                    "cy": raw_cy,
                     "size_px": size_px,
                     "x1": x1,
                     "y1": y1,
+                    "expected_local_center": (raw_cx - x1, raw_cy - y1),
                     "crop": crop,
                 })
 
             all_runs = []
             current_step = 0
 
-            # ── Combinatorial Loop ──────────────────────────────────
             for model_name in self.sr_models:
                 if self._is_cancelled:
                     break
 
-                # 1. Apply SR to hole crops once per model
                 sr_scale = 1 if model_name == "RAW" else 4
                 sr_crops = []
                 for hp in hole_patches:
                     if hp["crop"].size == 0:
                         sr_crops.append(None)
                     else:
-                        sr_crop = self.sr.apply_sr(hp["crop"], model_name)
-                        sr_crops.append(sr_crop)
+                        sr_crops.append(self.sr.apply_sr(hp["crop"], model_name))
 
                 for bin_m in self.bin_methods:
                     if self._is_cancelled:
@@ -178,7 +153,10 @@ class GridSearchWorker(QThread):
                             break
 
                         current_step += 1
-                        msg = f"Testing [{current_step}/{total_combinations}]: {model_name} | {bin_m} | {sub_m}"
+                        msg = (
+                            f"Testing [{current_step}/{total_combinations}]: "
+                            f"{model_name} | {bin_m} | {sub_m}"
+                        )
                         self.progress.emit(current_step, total_combinations, msg)
 
                         meas_list = []
@@ -186,49 +164,63 @@ class GridSearchWorker(QThread):
 
                         for idx, hp in enumerate(hole_patches):
                             sr_crop = sr_crops[idx]
-                            if sr_crop is None:
-                                continue
-
-                            x1, y1 = hp["x1"], hp["y1"]
                             nom = hp["nom"]
-
-                            # Convert to grayscale
-                            if len(sr_crop.shape) == 3:
-                                gray_crop = cv2.cvtColor(sr_crop, cv2.COLOR_BGR2GRAY)
-                            else:
-                                gray_crop = sr_crop
-
-                            # A. Binarization
-                            binary_crop = apply_binarization(gray_crop, method=bin_m)
-
-                            # B. Best contour extraction
-                            best_cnt = find_best_hole_contour(binary_crop, min_area=30.0)
-
                             measured_d_mm = 0.0
-                            if best_cnt is not None:
-                                # C. Subpixel point extraction
-                                sub_pts = extract_subpixel_points(gray_crop, best_cnt, method=sub_m)
-                                if len(sub_pts) >= 5:
-                                    # Inverse map from SR crop to full-frame undistorted coordinates
-                                    u_full = x1 + sub_pts[:, 0] / float(sr_scale)
-                                    v_full = y1 + sub_pts[:, 1] / float(sr_scale)
-                                    pts_full = np.column_stack([u_full, v_full]).astype(np.float32).reshape(-1, 1, 2)
+                            valid_measurement = False
 
-                                    # Perspective transform via Planar Homography H
-                                    pts_mm = cv2.perspectiveTransform(pts_full, H).reshape(-1, 2)
+                            if sr_crop is not None and sr_crop.size:
+                                try:
+                                    gray_crop = (
+                                        cv2.cvtColor(sr_crop, cv2.COLOR_BGR2GRAY)
+                                        if len(sr_crop.shape) == 3 else sr_crop
+                                    )
+                                    binary_crop = apply_binarization(gray_crop, method=bin_m)
+                                    expected_center = (
+                                        hp["expected_local_center"][0] * sr_scale,
+                                        hp["expected_local_center"][1] * sr_scale,
+                                    )
+                                    best_cnt = find_best_hole_contour(
+                                        binary_crop,
+                                        min_area=30.0,
+                                        expected_center=expected_center,
+                                        expected_diameter=hp["size_px"] * sr_scale,
+                                    )
 
-                                    # Least-squares circle fit
-                                    fit_res = fit_circle_least_squares(pts_mm)
-                                    if fit_res is not None:
-                                        measured_d_mm = float(fit_res["diameter"])
+                                    if best_cnt is not None:
+                                        sub_pts = extract_subpixel_points(
+                                            gray_crop, best_cnt, method=sub_m
+                                        )
+                                        if len(sub_pts) >= 5:
+                                            raw_u = hp["x1"] + sub_pts[:, 0] / float(sr_scale)
+                                            raw_v = hp["y1"] + sub_pts[:, 1] / float(sr_scale)
+                                            pts_raw = np.column_stack([raw_u, raw_v]).astype(
+                                                np.float32
+                                            ).reshape(-1, 1, 2)
+                                            pts_undistorted = cv2.undistortPoints(
+                                                pts_raw, K, D, P=K
+                                            )
+                                            pts_mm = cv2.perspectiveTransform(
+                                                pts_undistorted, H
+                                            ).reshape(-1, 2)
+                                            fit_res = fit_circle_least_squares(pts_mm)
+                                            if fit_res is not None and np.isfinite(fit_res["diameter"]):
+                                                measured_d_mm = float(fit_res["diameter"])
+                                                valid_measurement = measured_d_mm > 0.0
+                                except Exception as exc:
+                                    self.error_occurred.emit(
+                                        f"{hp['id']} failed for {model_name}/{bin_m}/{sub_m}: {exc}"
+                                    )
+                                    return
 
-                            # Fallback if fit failed
-                            if measured_d_mm <= 0.0:
-                                measured_d_mm = hp["size_px"] * scale_fallback
-
-                            delta_d = measured_d_mm - nom
-                            deltas.append(delta_d)
-                            status = "PASS" if abs(delta_d) <= self.tolerance else "FAIL"
+                            if valid_measurement:
+                                delta_d = measured_d_mm - nom
+                                deltas.append(delta_d)
+                                status = "PASS" if abs(delta_d) <= self.tolerance else "FAIL"
+                            else:
+                                # Never report the registered pixel diameter as a
+                                # measured value when contour extraction fails.
+                                delta_d = float("nan")
+                                status = "INVALID"
 
                             hm = HoleMeasurement(
                                 hole_id=hp["id"],
@@ -245,7 +237,6 @@ class GridSearchWorker(QThread):
                             )
                             meas_list.append(hm)
 
-                        # Aggregate metrics for this combination
                         if deltas:
                             bias = float(np.mean(deltas))
                             mae = float(np.mean(np.abs(deltas)))
@@ -274,13 +265,10 @@ class GridSearchWorker(QThread):
                             sd_mm=sd,
                             max_ae_mm=max_ae,
                         )
-
-                        # Save to master storage
                         self.storage.save_run(run)
                         all_runs.append(run)
                         self.run_finished.emit(run)
 
-            # Export combined grid search CSV
             if all_runs:
                 self._export_grid_summary_csv(all_runs, grid_csv_path)
 
