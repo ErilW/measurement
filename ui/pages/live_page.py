@@ -1005,18 +1005,12 @@ class LivePage(QWidget):
         self.table_grid_matrix.setRowCount(0)
         self.grid_runs_history.clear()
 
-        # Undistort current frame for the experiment
-        K = self.controller.calibration.get_K(prof)
-        D = self.controller.calibration.get_D(prof)
-        try:
-            undistorted = cv2.undistort(self.latest_frame, K, D)
-        except Exception as exc:
-            self._on_grid_cleanup()
-            QMessageBox.critical(self, "Undistortion Failed", str(exc))
-            return
+        # Grid worker crops in the same RAW pixel domain as Registration JSON.
+        # It undistorts extracted contour points before applying the bound H.
+        raw_frame = self.latest_frame.copy()
 
         self.grid_worker = GridSearchWorker(
-            frame=undistorted,
+            frame=raw_frame,
             registration=self.current_registration,
             calib_profile=prof,
             selected_binarizations=sel_bins,
