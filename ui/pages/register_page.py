@@ -482,6 +482,14 @@ class RegisterPage(QWidget):
             "reference_image": "reference.png",
             "reference_resolution": [self.reference.shape[1], self.reference.shape[0]],
             "plate_boundary_polygon": plate_contour_pts,
+            "detection_parameters": {
+                "restrict_to_plate": self.chk_restrict_plate.isChecked(),
+                "min_area": float(self.spin_min_area.value()),
+                "max_area": float(self.spin_max_area.value()),
+                "plate_threshold": 90,
+                "hole_thresholds": [90, 128, 150],
+                "deduplication_distance_px": 8.0,
+            },
             "holes": serializable_holes,
             "created_at": datetime.now().isoformat(),
         }

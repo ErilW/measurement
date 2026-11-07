@@ -782,7 +782,12 @@ class LivePage(QWidget):
         annotated = frame.copy()
         img_h, img_w = frame.shape[:2]
         holes = self.current_registration.get("holes", [])
-        detection = detect_plate_and_holes(frame, min_area=30.0, max_area=2000000.0)
+        detection_cfg = self.current_registration.get("detection_parameters", {})
+        detection = detect_plate_and_holes(
+            frame,
+            min_area=float(detection_cfg.get("min_area", 30.0)),
+            max_area=float(detection_cfg.get("max_area", 2000000.0)),
+        )
         if detection["plate_contour"] is None:
             QMessageBox.warning(
                 self, "Plate Detection Failed",

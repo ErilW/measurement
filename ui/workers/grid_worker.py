@@ -96,8 +96,11 @@ class GridSearchWorker(QThread):
             # and Single Run. Map registered identities onto live blobs, never stale pixels.
             img_h, img_w = self.frame.shape[:2]
             res_str = f"{img_w}x{img_h}"
+            detection_cfg = self.registration.get("detection_parameters", {})
             detection = detect_plate_and_holes(
-                self.frame, min_area=30.0, max_area=2000000.0
+                self.frame,
+                min_area=float(detection_cfg.get("min_area", 30.0)),
+                max_area=float(detection_cfg.get("max_area", 2000000.0)),
             )
             if detection["plate_contour"] is None:
                 self.error_occurred.emit(
