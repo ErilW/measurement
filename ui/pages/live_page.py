@@ -37,6 +37,9 @@ class LivePage(QWidget):
         self.current_registration = None
         self.latest_frame = None
         self.last_annotated_frame = None
+        # This is only an operator attestation for an unchanged plate pose.
+        # It is not automatic visual localization.
+        self.plate_pose_confirmed = False
         self.grid_worker = None
         self.grid_runs_history: List[MeasurementRun] = []
         self.last_grid_csv_path: Optional[str] = None
@@ -511,6 +514,7 @@ class LivePage(QWidget):
                     raise ValueError(f"Registration hole #{index} has invalid center/size.")
 
             self.current_registration = data
+            self.plate_pose_confirmed = False
             pname = data.get("plate_name", Path(path).stem)
             holes_count = len(holes)
             self.lbl_plate_status.setText(f"✓ {pname} ({holes_count} holes)")
@@ -522,6 +526,7 @@ class LivePage(QWidget):
             )
         except Exception as exc:
             self.current_registration = None
+            self.plate_pose_confirmed = False
             self.lbl_plate_status.setText("No valid plate loaded")
             self._update_live_telemetry_bar()
             self._update_grid_combinations_count()
@@ -651,6 +656,12 @@ class LivePage(QWidget):
             or self.controller.calibration.get_H(profile) is None
         ):
             return False, "Calibration profile is incomplete: K, D, and H are required."
+        if not self.plate_pose_confirmed:
+            return False, (
+                "The current build has no automatic reference-to-live plate matcher. "
+                "Confirm that the physical plate is present in exactly the same position "
+                "and orientation as the saved registration before inspection."
+            )
         return True, ""
 
     def inspect_current_frame(self):
@@ -662,6 +673,19 @@ class LivePage(QWidget):
                 reason + "\n\nNo measurements were generated or saved."
             )
             return
+
+        confirm = QMessageBox.question(
+            self,
+            "Confirm Registered Plate Pose",
+            "Is the same physical plate present, flat, and aligned in exactly the same "
+            "position and orientation as its saved registration image?\\n\\n"
+            "This is an operator confirmation, not automatic plate detection.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if confirm != QMessageBox.Yes:
+            return
+        self.plate_pose_confirmed = True
 
         model_name = self.combo_model.currentText()
         bin_method = self.combo_single_bin.currentText()
@@ -858,6 +882,19 @@ class LivePage(QWidget):
         sel_bins = [name for name, chk in self.chk_bins.items() if chk.isChecked()]
         sel_subs = [name for name, chk in self.chk_subpixs.items() if chk.isChecked()]
         sel_mods = [name for name, chk in self.chk_models.items() if chk.isChecked()]
+
+        confirm = QMessageBox.question(
+            self,
+            "Confirm Registered Plate Pose",
+            "Is the same physical plate present, flat, and aligned in exactly the same "
+            "position and orientation as its saved registration image?\\n\\n"
+            "This is an operator confirmation, not automatic plate detection.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if confirm != QMessageBox.Yes:
+            return
+        self.plate_pose_confirmed = True
 
         if not sel_bins:
             QMessageBox.warning(self, "Checklist Incomplete", "Please select at least 1 Binarization method.")
