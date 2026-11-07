@@ -40,6 +40,7 @@ def find_best_hole_contour(
     binary: np.ndarray,
     min_area: float = 20.0,
     expected_center: Optional[Tuple[float, float]] = None,
+    expected_diameter: Optional[float] = None,
 ) -> Optional[np.ndarray]:
     """Find the best circular hole contour inside a cropped patch.
 
@@ -69,7 +70,6 @@ def find_best_hole_contour(
         if circularity < 0.25:
             continue
 
-        # Proximity to center
         M = cv2.moments(c)
         if M["m00"] > 0:
             cx = M["m10"] / M["m00"]
@@ -77,9 +77,21 @@ def find_best_hole_contour(
         else:
             (cx, cy), _ = cv2.minEnclosingCircle(c)
 
-        dist = np.hypot(cx - target_cx, cy - target_cy)
-        # Score combines center distance and circularity
-        score = dist / (circularity + 1e-4)
+        dist = float(np.hypot(cx - target_cx, cy - target_cy))
+
+        if expected_diameter is not None and expected_diameter > 0:
+            # Registration size is a localization prior, not a measurement.
+            # Reject background/neighbor contours that cannot belong to this hole.
+            equivalent_diameter = 2.0 * np.sqrt(area / np.pi)
+            ratio = equivalent_diameter / float(expected_diameter)
+            max_center_error = max(3.0, float(expected_diameter) * 0.30)
+            if dist > max_center_error or not (0.55 <= ratio <= 1.60):
+                continue
+            size_error = abs(np.log(max(ratio, 1e-8)))
+            center_error = dist / max(float(expected_diameter) * 0.30, 1.0)
+            score = center_error + size_error + (1.0 - circularity)
+        else:
+            score = dist / (circularity + 1e-4)
 
         if score < best_score:
             best_score = score
