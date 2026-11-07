@@ -310,20 +310,24 @@ class CalibrationPage(QWidget):
             self.chk_undistort.setEnabled(False)
             self.lbl_int_status.setText("Intrinsic K,D are not calibrated for this profile.")
 
-        # Load H into planar calibrator
-        if p.H is not None:
+        # H is usable only when its coordinate domain is explicitly known.
+        if p.H is not None and p.coordinate_domain == "undistorted":
             self.planar_calib.H = np.array(p.H, dtype=np.float64)
             self.planar_calib.H_inv = np.array(p.H_inv, dtype=np.float64) if p.H_inv is not None else np.linalg.inv(self.planar_calib.H)
-            self.lbl_planar_status.setText(f"✓ Planar H loaded. Scale: {p.scale_mm_per_px:.4f} mm/px.")
             self._update_planar_table(p)
             self.lbl_planar_status.setText(
-                f"✓ Planar H loaded ({p.coordinate_domain}). RMSE: {p.planar_fit_rmse:.4f} mm."
+                f"✓ Planar H loaded (undistorted). RMSE: {p.planar_fit_rmse:.4f} mm."
             )
         else:
             self.planar_calib.H = None
             self.planar_calib.H_inv = None
             self.table_planar.setRowCount(0)
-            self.lbl_planar_status.setText("Planar H is not calibrated for this profile.")
+            if p.H is not None:
+                self.lbl_planar_status.setText(
+                    "⚠ Existing H has unknown coordinate domain. Recompute H for this profile."
+                )
+            else:
+                self.lbl_planar_status.setText("Planar H is not calibrated for this profile.")
 
         self._update_profile_banner(p)
 
