@@ -733,7 +733,13 @@ class LivePage(QWidget):
     # Single Run Inspection
     # ─────────────────────────────────────────────────────────────────
     def inspect_current_frame(self):
-        """Execute single metrology inspection run on the latest frame."""
+        """Inspect using registration's RAW pixel coordinate domain.
+
+        Registration centers are captured from the raw camera frame. Keep ROI
+        extraction in that same domain, then undistort only the extracted edge
+        points before applying the profile homography (which is defined in the
+        undistorted pixel domain).
+        """
         if self.latest_frame is None:
             QMessageBox.warning(self, "No Live Feed", "Camera feed is not running.")
             return
@@ -749,25 +755,34 @@ class LivePage(QWidget):
         bin_method = self.combo_single_bin.currentText()
         sub_method = self.combo_single_subpix.currentText()
         tolerance = self.spin_tolerance.value()
+
         prof = self._get_program_calibration()
         if prof is None:
             return
-        K = self.controller.calibration.get_K(prof)
-        D = self.controller.calibration.get_D(prof)
-        H = self.controller.calibration.get_H(prof)
-        frame = self.latest_frame.copy()
+
         try:
-            undistorted = cv2.undistort(frame, K, D)
+            K = self.controller.calibration.get_K(prof)
+            D = self.controller.calibration.get_D(prof)
+            H = self.controller.calibration.get_H(prof)
+            if K is None or D is None or H is None:
+                raise ValueError("Bound calibration must contain valid K, D, and H.")
+            K = np.asarray(K, dtype=np.float64).reshape(3, 3)
+            D = np.asarray(D, dtype=np.float64).reshape(-1)
+            H = np.asarray(H, dtype=np.float64).reshape(3, 3)
+            if not (np.isfinite(K).all() and np.isfinite(D).all() and np.isfinite(H).all()):
+                raise ValueError("Calibration contains non-finite values.")
         except Exception as exc:
-            QMessageBox.critical(self, "Undistortion Failed", str(exc))
+            QMessageBox.critical(self, "Invalid Calibration", str(exc))
             return
 
+        # Keep the frame in RAW coordinates so saved registration ROIs remain exact.
+        frame = self.latest_frame.copy()
+        annotated = frame.copy()
+        img_h, img_w = frame.shape[:2]
         holes = self.current_registration.get("holes", [])
-        annotated = undistorted.copy()
         meas_list = []
         deltas = []
-
-        img_h, img_w = undistorted.shape[:2]
+        invalid_count = 0
 
         for r, hole_data in enumerate(holes):
             hid = hole_data.get("hole_id", f"H{r+1:02d}")
@@ -777,65 +792,93 @@ class LivePage(QWidget):
             size_px = float(hole_data.get("size", 100.0))
 
             raw_cx, raw_cy = float(center[0]), float(center[1])
-            raw_radius = max(10.0, size_px / 2.0)
-            angles = np.linspace(0.0, 2.0 * np.pi, 16, endpoint=False)
-            raw_ring = np.column_stack((raw_cx + raw_radius * np.cos(angles),
-                                        raw_cy + raw_radius * np.sin(angles))).astype(np.float32).reshape(-1, 1, 2)
-            undistorted_ring = cv2.undistortPoints(raw_ring, K, D, P=K).reshape(-1, 2)
-            undistorted_center = cv2.undistortPoints(
-                np.array([[[raw_cx, raw_cy]]], dtype=np.float32), K, D, P=K).reshape(2)
-            cx, cy = float(undistorted_center[0]), float(undistorted_center[1])
-            radius_px = max(10.0, float(np.mean(np.linalg.norm(
-                undistorted_ring - undistorted_center.reshape(1, 2), axis=1))))
-            size_px = radius_px * 2.0
-            margin = int(radius_px * 1.5)
+            raw_radius = max(5.0, size_px / 2.0)
+            margin = max(12, int(np.ceil(raw_radius * 1.5)))
 
-            x1 = max(0, int(cx - margin))
-            y1 = max(0, int(cy - margin))
-            x2 = min(img_w, int(cx + margin))
-            y2 = min(img_h, int(cy + margin))
+            x1 = max(0, int(np.floor(raw_cx - margin)))
+            y1 = max(0, int(np.floor(raw_cy - margin)))
+            x2 = min(img_w, int(np.ceil(raw_cx + margin)))
+            y2 = min(img_h, int(np.ceil(raw_cy + margin)))
 
-            crop = undistorted[y1:y2, x1:x2]
-            if crop.size == 0 or crop.shape[0] < 10 or crop.shape[1] < 10:
-                continue
-
-            sr_scale = 1 if model_name == "RAW" else 4
-            sr_crop = self.controller.sr.apply_sr(crop, model_name)
-
-            if len(sr_crop.shape) == 3:
-                gray_crop = cv2.cvtColor(sr_crop, cv2.COLOR_BGR2GRAY)
-            else:
-                gray_crop = sr_crop
-
-            binary_crop = apply_binarization(gray_crop, method=bin_method)
-            best_cnt = find_best_hole_contour(binary_crop, min_area=30.0)
-
+            crop = frame[y1:y2, x1:x2]
             measured_d_mm = 0.0
-            if best_cnt is not None:
-                sub_pts = extract_subpixel_points(gray_crop, best_cnt, method=sub_method)
-                if len(sub_pts) >= 5:
-                    u_full = x1 + sub_pts[:, 0] / float(sr_scale)
-                    v_full = y1 + sub_pts[:, 1] / float(sr_scale)
-                    pts_full = np.column_stack([u_full, v_full]).astype(np.float32).reshape(-1, 1, 2)
+            valid_measurement = False
 
-                    pts_mm = cv2.perspectiveTransform(pts_full, H).reshape(-1, 2)
-                    fit_res = fit_circle_least_squares(pts_mm)
-                    if fit_res is not None:
-                        measured_d_mm = float(fit_res["diameter"])
+            if crop.size and crop.shape[0] >= 10 and crop.shape[1] >= 10:
+                sr_scale = 1 if model_name == "RAW" else 4
+                try:
+                    sr_crop = self.controller.sr.apply_sr(crop, model_name)
+                    gray_crop = (
+                        cv2.cvtColor(sr_crop, cv2.COLOR_BGR2GRAY)
+                        if len(sr_crop.shape) == 3 else sr_crop
+                    )
+                    binary_crop = apply_binarization(gray_crop, method=bin_method)
+                    expected_center = (
+                        (raw_cx - x1) * sr_scale,
+                        (raw_cy - y1) * sr_scale,
+                    )
+                    best_cnt = find_best_hole_contour(
+                        binary_crop,
+                        min_area=30.0,
+                        expected_center=expected_center,
+                        expected_diameter=size_px * sr_scale,
+                    )
 
-            if measured_d_mm <= 0.0:
-                measured_d_mm = size_px * prof.scale_mm_per_px
+                    if best_cnt is not None:
+                        sub_pts = extract_subpixel_points(
+                            gray_crop, best_cnt, method=sub_method
+                        )
+                        if len(sub_pts) >= 5:
+                            # SR crop -> RAW full-frame coordinates.
+                            raw_u = x1 + sub_pts[:, 0] / float(sr_scale)
+                            raw_v = y1 + sub_pts[:, 1] / float(sr_scale)
+                            pts_raw = np.column_stack([raw_u, raw_v]).astype(
+                                np.float32
+                            ).reshape(-1, 1, 2)
 
-            delta_d = measured_d_mm - nom
-            deltas.append(delta_d)
-            status = "PASS" if abs(delta_d) <= tolerance else "FAIL"
-            status_color = (0, 220, 90) if status == "PASS" else (0, 0, 255)
+                            # RAW pixels -> UNDISTORTED pixels -> metric plane (mm).
+                            pts_undistorted = cv2.undistortPoints(
+                                pts_raw, K, D, P=K
+                            )
+                            pts_mm = cv2.perspectiveTransform(
+                                pts_undistorted, H
+                            ).reshape(-1, 2)
 
-            cv2.circle(annotated, (int(cx), int(cy)), int(radius_px), status_color, 2)
-            cv2.circle(annotated, (int(cx), int(cy)), 3, status_color, -1)
-            label = f"{hname}: {measured_d_mm:.3f} mm (Δ{delta_d:+.3f})"
-            cv2.putText(annotated, label, (int(cx - radius_px), int(cy + radius_px + 22)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, status_color, 2)
+                            fit_res = fit_circle_least_squares(pts_mm)
+                            if fit_res is not None and np.isfinite(fit_res["diameter"]):
+                                measured_d_mm = float(fit_res["diameter"])
+                                valid_measurement = measured_d_mm > 0.0
+                except Exception as exc:
+                    print(f"[Inspection] {hid} failed: {exc}")
+
+            if valid_measurement:
+                delta_d = measured_d_mm - nom
+                deltas.append(delta_d)
+                status = "PASS" if abs(delta_d) <= tolerance else "FAIL"
+                status_color = (0, 220, 90) if status == "PASS" else (0, 0, 255)
+                label = f"{hname}: {measured_d_mm:.3f} mm (d{delta_d:+.3f})"
+            else:
+                # Do not turn the registration's approximate pixel size into a
+                # fabricated measurement when edge extraction or circle fitting fails.
+                delta_d = float("nan")
+                status = "INVALID"
+                status_color = (0, 165, 255)
+                invalid_count += 1
+                label = f"{hname}: INVALID"
+
+            cv2.circle(
+                annotated, (int(round(raw_cx)), int(round(raw_cy))),
+                int(round(raw_radius)), status_color, 2
+            )
+            cv2.circle(
+                annotated, (int(round(raw_cx)), int(round(raw_cy))),
+                3, status_color, -1
+            )
+            cv2.putText(
+                annotated, label,
+                (int(round(raw_cx - raw_radius)), int(round(raw_cy + raw_radius + 22))),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.65, status_color, 2
+            )
 
             hm = HoleMeasurement(
                 hole_id=hid,
@@ -843,8 +886,8 @@ class LivePage(QWidget):
                 nominal_mm=nom,
                 measured_mm=measured_d_mm,
                 delta_mm=delta_d,
-                center_x_px=cx,
-                center_y_px=cy,
+                center_x_px=raw_cx,
+                center_y_px=raw_cy,
                 diameter_px=size_px,
                 status=status,
                 binarization_method=bin_method,
@@ -852,37 +895,45 @@ class LivePage(QWidget):
             )
             meas_list.append(hm)
 
-        # Update table
         self.table_live.setRowCount(len(meas_list))
         for r, hm in enumerate(meas_list):
             self.table_live.setItem(r, 0, QTableWidgetItem(hm.hole_id))
             self.table_live.setItem(r, 1, QTableWidgetItem(f"{hm.nominal_mm:.3f}"))
-            self.table_live.setItem(r, 2, QTableWidgetItem(f"{hm.measured_mm:.3f}"))
-            self.table_live.setItem(r, 3, QTableWidgetItem(f"{hm.delta_mm:+.3f}"))
+            self.table_live.setItem(r, 2, QTableWidgetItem(
+                f"{hm.measured_mm:.3f}" if hm.status != "INVALID" else "INVALID"
+            ))
+            self.table_live.setItem(r, 3, QTableWidgetItem(
+                f"{hm.delta_mm:+.3f}" if np.isfinite(hm.delta_mm) else "—"
+            ))
             self.table_live.setItem(r, 4, QTableWidgetItem(model_name))
             self.table_live.setItem(r, 5, QTableWidgetItem(sub_method))
-            self.table_live.setItem(r, 6, QTableWidgetItem(ht))
+            self.table_live.setItem(r, 6, QTableWidgetItem(prof.height_label))
 
             st_item = QTableWidgetItem(hm.status)
-            st_item.setForeground(Qt.darkGreen if hm.status == "PASS" else Qt.red)
+            st_item.setForeground(
+                Qt.darkGreen if hm.status == "PASS"
+                else (Qt.darkYellow if hm.status == "INVALID" else Qt.red)
+            )
             self.table_live.setItem(r, 7, st_item)
 
         self.last_annotated_frame = annotated
         self.camera.set_frame(annotated)
 
-        # Calculate stats
         if deltas:
             bias = float(np.mean(deltas))
             mae = float(np.mean(np.abs(deltas)))
             sd = float(np.std(deltas))
             max_ae = float(np.max(np.abs(deltas)))
             self.lbl_stats_summary.setText(
-                f"Bias: {bias:+.4f} mm | MAE: {mae:.4f} mm | SD: {sd:.4f} mm | MaxAE: {max_ae:.4f} mm"
+                f"Valid: {len(deltas)}/{len(meas_list)} | Bias: {bias:+.4f} mm | "
+                f"MAE: {mae:.4f} mm | SD: {sd:.4f} mm | MaxAE: {max_ae:.4f} mm"
             )
         else:
             bias = mae = sd = max_ae = 0.0
+            self.lbl_stats_summary.setText(
+                f"Valid: 0/{len(meas_list)} | No valid hole measurements"
+            )
 
-        # Save run
         run_id = f"RUN_{uuid.uuid4().hex[:8].upper()}"
         plate_id = self.current_registration.get("registration_id", "PLATE_01")
         plate_name = self.current_registration.get("plate_name", plate_id)
@@ -895,7 +946,7 @@ class LivePage(QWidget):
             model=model_name,
             binarization_method=bin_method,
             subpixel_method=sub_method,
-            resolution=f"{w}x{h}",
+            resolution=f"{img_w}x{img_h}",
             height_profile=prof.height_label,
             calibration_profile_id=prof.profile_id,
             tolerance_mm=tolerance,
@@ -909,7 +960,12 @@ class LivePage(QWidget):
 
         self.controller.storage.save_run(run)
         self._refresh_history_filters()
-        self.tab_results.setCurrentIndex(0)  # Switch to Single Run tab
+        self.tab_results.setCurrentIndex(0)
+
+        if invalid_count:
+            self.lbl_stats_summary.setToolTip(
+                f"{invalid_count} hole(s) were marked INVALID. No registration-size fallback was used."
+            )
 
     # ─────────────────────────────────────────────────────────────────
     # Combinatorial Grid Search Experiment Runner
