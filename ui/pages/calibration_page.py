@@ -238,8 +238,11 @@ class CalibrationPage(QWidget):
         self.combo_profiles.clear()
         profiles = self.controller.calibration.list_profiles()
 
-        cur_w = int(self.controller.camera_config.get("resolution_w", 3840))
-        cur_h = int(self.controller.camera_config.get("resolution_h", 2160))
+        if self.latest_frame is not None:
+            cur_h, cur_w = self.latest_frame.shape[:2]
+        else:
+            cur_w = int(self.controller.camera_config.get("resolution_w", 3840))
+            cur_h = int(self.controller.camera_config.get("resolution_h", 2160))
         self.lbl_cur_res.setText(f"{cur_w}×{cur_h}")
 
         current_height = self.edit_height.text().strip() or "25cm"
@@ -334,8 +337,11 @@ class CalibrationPage(QWidget):
         )
 
     def _create_new_profile(self):
-        w = int(self.controller.camera_config.get("resolution_w", 3840))
-        h = int(self.controller.camera_config.get("resolution_h", 2160))
+        if self.latest_frame is not None:
+            h, w = self.latest_frame.shape[:2]
+        else:
+            w = int(self.controller.camera_config.get("resolution_w", 3840))
+            h = int(self.controller.camera_config.get("resolution_h", 2160))
         ht = self.edit_height.text().strip() or "25cm"
         existing = self.controller.calibration.find_profile(ht, w, h)
         if existing is not None:
