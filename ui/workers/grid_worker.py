@@ -23,6 +23,7 @@ from core.metrology_algorithms import (
     find_best_hole_contour,
 )
 from core.storage import HoleMeasurement, MeasurementRun
+from core.plate_detection import detect_plate_and_holes, map_reference_holes_to_live
 
 
 class GridSearchWorker(QThread):
@@ -91,10 +92,54 @@ class GridSearchWorker(QThread):
             plate_id = self.registration.get("registration_id", "PLATE_01")
             plate_name = self.registration.get("plate_name", plate_id)
 
-            # Registration centers/sizes are RAW camera pixels. Crop in RAW
-            # coordinates; undistort extracted edge points only before H.
+            # Use the same plate silhouette and hole-blob detector as Register Plate
+            # and Single Run. Map registered identities onto live blobs, never stale pixels.
             img_h, img_w = self.frame.shape[:2]
             res_str = f"{img_w}x{img_h}"
+            detection = detect_plate_and_holes(
+                self.frame, min_area=30.0, max_area=2000000.0
+            )
+            if detection["plate_contour"] is None:
+                self.error_occurred.emit(
+                    "Live plate silhouette detection failed; grid search was not run."
+                )
+                return
+            projected_centers = map_reference_holes_to_live(
+                self.registration, detection["plate_contour"]
+            )
+            if projected_centers is None or len(projected_centers) != len(holes):
+                self.error_occurred.emit(
+                    "Registration plate geometry cannot be mapped to the live plate. "
+                    "Re-register the plate before grid search."
+                )
+                return
+
+            live_blobs = detection["holes"]
+            available = set(range(len(live_blobs)))
+            matched = {}
+            for index, expected in enumerate(projected_centers):
+                if not available:
+                    matched[index] = None
+                    continue
+                nearest = min(
+                    available,
+                    key=lambda j: float(np.hypot(
+                        live_blobs[j]["center"][0] - expected[0],
+                        live_blobs[j]["center"][1] - expected[1]
+                    ))
+                )
+                expected_size = float(
+                    holes[index].get("size", live_blobs[nearest]["size"])
+                )
+                distance = float(np.hypot(
+                    live_blobs[nearest]["center"][0] - expected[0],
+                    live_blobs[nearest]["center"][1] - expected[1]
+                ))
+                if distance <= max(12.0, expected_size * 0.65):
+                    matched[index] = live_blobs[nearest]
+                    available.remove(nearest)
+                else:
+                    matched[index] = None
 
             timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
             grid_csv_path = self.storage.results_dir / f"grid_search_{timestamp_str}.csv"
@@ -104,27 +149,31 @@ class GridSearchWorker(QThread):
                 hid = h_data.get("hole_id", f"H{r+1:02d}")
                 hname = h_data.get("name", hid)
                 nom = float(h_data.get("nominal_mm", 10.0))
-                center = h_data.get("center", [img_w / 2.0, img_h / 2.0])
-                size_px = float(h_data.get("size", 100.0))
-                raw_cx, raw_cy = float(center[0]), float(center[1])
+                blob = matched.get(r)
+                if blob is None:
+                    hole_patches.append({
+                        "id": hid, "name": hname, "nom": nom,
+                        "cx": float(projected_centers[r][0]),
+                        "cy": float(projected_centers[r][1]),
+                        "size_px": float(h_data.get("size", 0.0)),
+                        "x1": 0, "y1": 0, "expected_local_center": (0.0, 0.0),
+                        "crop": None,
+                    })
+                    continue
+
+                raw_cx, raw_cy = map(float, blob["center"])
+                size_px = float(blob["size"])
                 raw_radius = max(5.0, size_px / 2.0)
                 margin = max(12, int(np.ceil(raw_radius * 1.5)))
-
                 x1 = max(0, int(np.floor(raw_cx - margin)))
                 y1 = max(0, int(np.floor(raw_cy - margin)))
                 x2 = min(img_w, int(np.ceil(raw_cx + margin)))
                 y2 = min(img_h, int(np.ceil(raw_cy + margin)))
                 crop = self.frame[y1:y2, x1:x2]
-
                 hole_patches.append({
-                    "id": hid,
-                    "name": hname,
-                    "nom": nom,
-                    "cx": raw_cx,
-                    "cy": raw_cy,
-                    "size_px": size_px,
-                    "x1": x1,
-                    "y1": y1,
+                    "id": hid, "name": hname, "nom": nom,
+                    "cx": raw_cx, "cy": raw_cy, "size_px": size_px,
+                    "x1": x1, "y1": y1,
                     "expected_local_center": (raw_cx - x1, raw_cy - y1),
                     "crop": crop,
                 })
@@ -139,7 +188,7 @@ class GridSearchWorker(QThread):
                 sr_scale = 1 if model_name == "RAW" else 4
                 sr_crops = []
                 for hp in hole_patches:
-                    if hp["crop"].size == 0:
+                    if hp["crop"] is None or hp["crop"].size == 0:
                         sr_crops.append(None)
                     else:
                         sr_crops.append(self.sr.apply_sr(hp["crop"], model_name))
