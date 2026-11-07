@@ -76,7 +76,24 @@ class GridSearchWorker(QThread):
                 self.error_occurred.emit("No holes registered on the active plate.")
                 return
 
-            H = self.calib_profile.H
+            # CalibrationProfile stores H as a JSON-serializable Python list.
+            # OpenCV perspectiveTransform requires a NumPy 3x3 matrix.
+            if self.calib_profile.H is None:
+                raise ValueError(
+                    f"Bound calibration profile '{self.calib_profile.profile_id}' has no homography (H)."
+                )
+            try:
+                H = np.asarray(self.calib_profile.H, dtype=np.float64).reshape(3, 3)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Bound calibration profile '{self.calib_profile.profile_id}' has an invalid homography: {exc}"
+                ) from exc
+
+            if not np.isfinite(H).all():
+                raise ValueError(
+                    f"Bound calibration profile '{self.calib_profile.profile_id}' contains non-finite homography values."
+                )
+
             scale_fallback = self.calib_profile.scale_mm_per_px
             prof_id = self.calib_profile.profile_id
             height_lbl = self.calib_profile.height_label
