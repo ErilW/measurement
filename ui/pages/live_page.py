@@ -746,6 +746,7 @@ class LivePage(QWidget):
             cx, cy = float(undistorted_center[0]), float(undistorted_center[1])
             radius_px = max(10.0, float(np.mean(np.linalg.norm(
                 undistorted_ring - undistorted_center.reshape(1, 2), axis=1))))
+            size_px = radius_px * 2.0
             margin = int(radius_px * 1.5)
 
             x1 = max(0, int(cx - margin))
