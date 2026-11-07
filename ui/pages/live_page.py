@@ -631,6 +631,11 @@ class LivePage(QWidget):
             "fingerprint": self._calibration_fingerprint(profile),
             "bound_at": datetime.now().isoformat(timespec="seconds"),
         }
+        import shutil
+        backup_path = self.current_registration_path.with_name(
+            f"{self.current_registration_path.name}.{datetime.now():%Y%m%d_%H%M%S}.bak"
+        )
+        shutil.copy2(self.current_registration_path, backup_path)
         self.current_registration_path.write_text(
             json.dumps(self.current_registration, indent=2), encoding="utf-8")
         self.controller.set_active_profile(profile)
