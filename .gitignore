@@ -37,10 +37,11 @@ ENV/
 *.swp
 *.swo
 
-# Large temporary captures and raw dumps
+# Large temporary captures, raw dumps, and thesis research archives (1.2GB)
 HR/
 captures/
 results/
+docs/
 image_*.png
 
 # Model weights (locally uploaded by user)

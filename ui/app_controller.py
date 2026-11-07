@@ -148,6 +148,9 @@ class AppController(QObject):
     def set_active_profile(self, profile: CalibrationProfile | None):
         self.active_profile = profile
 
+    def get_active_profile(self) -> CalibrationProfile | None:
+        return self.active_profile
+
     def has_valid_calibration(self) -> bool:
         """Check if active profile has both K and H."""
         if self.active_profile is None:

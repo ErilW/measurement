@@ -29,6 +29,8 @@ class HoleMeasurement:
     center_y_px: float
     diameter_px: float
     status: str  # "PASS" or "FAIL"
+    binarization_method: str = "Otsu"
+    subpixel_method: str = "Sobel_Parabola"
 
 
 @dataclass
@@ -44,6 +46,8 @@ class MeasurementRun:
     height_profile: str  # e.g. "25cm"
     calibration_profile_id: str
     tolerance_mm: float
+    binarization_method: str = "Otsu"
+    subpixel_method: str = "Sobel_Parabola"
     holes: List[HoleMeasurement] = field(default_factory=list)
     camera_settings: Dict = field(default_factory=dict)
 
@@ -66,6 +70,8 @@ _CSV_COLUMNS: List[str] = [
     "measured_mm",
     "delta_mm",
     "model",
+    "binarization_method",
+    "subpixel_method",
     "resolution",
     "height_profile",
     "calibration_profile_id",
@@ -172,6 +178,8 @@ class Storage:
                     hole.measured_mm,
                     hole.delta_mm,
                     run.model,
+                    getattr(run, "binarization_method", "Otsu"),
+                    getattr(run, "subpixel_method", "Sobel_Parabola"),
                     run.resolution,
                     run.height_profile,
                     run.calibration_profile_id,
@@ -201,26 +209,56 @@ class Storage:
         try:
             with open(json_path, "r", encoding="utf-8") as fh:
                 data: dict = json.load(fh)
-            data["holes"] = [
-                HoleMeasurement(**h) for h in data.get("holes", [])
-            ]
-            return MeasurementRun(**data)
-        except (json.JSONDecodeError, TypeError, KeyError):
+            holes_data = data.pop("holes", [])
+            data.pop("binarization_method", None)
+            data.pop("subpixel_method", None)
+            bin_m = data.get("binarization_method", "Otsu")
+            sub_m = data.get("subpixel_method", "Sobel_Parabola")
+            holes = []
+            for h in holes_data:
+                h_copy = dict(h)
+                holes.append(HoleMeasurement(
+                    hole_id=h_copy.get("hole_id", ""),
+                    hole_name=h_copy.get("hole_name", ""),
+                    nominal_mm=float(h_copy.get("nominal_mm", 0.0)),
+                    measured_mm=float(h_copy.get("measured_mm", 0.0)),
+                    delta_mm=float(h_copy.get("delta_mm", 0.0)),
+                    center_x_px=float(h_copy.get("center_x_px", 0.0)),
+                    center_y_px=float(h_copy.get("center_y_px", 0.0)),
+                    diameter_px=float(h_copy.get("diameter_px", 0.0)),
+                    status=h_copy.get("status", "FAIL"),
+                    binarization_method=h_copy.get("binarization_method", bin_m),
+                    subpixel_method=h_copy.get("subpixel_method", sub_m),
+                ))
+            return MeasurementRun(
+                run_id=data.get("run_id", ""),
+                timestamp=data.get("timestamp", ""),
+                plate_id=data.get("plate_id", ""),
+                plate_name=data.get("plate_name", ""),
+                model=data.get("model", "RAW"),
+                resolution=data.get("resolution", ""),
+                height_profile=data.get("height_profile", ""),
+                calibration_profile_id=data.get("calibration_profile_id", ""),
+                tolerance_mm=float(data.get("tolerance_mm", 0.05)),
+                binarization_method=bin_m,
+                subpixel_method=sub_m,
+                holes=holes,
+                camera_settings=data.get("camera_settings", {}),
+                bias_mm=float(data.get("bias_mm", 0.0)),
+                mae_mm=float(data.get("mae_mm", 0.0)),
+                sd_mm=float(data.get("sd_mm", 0.0)),
+                max_ae_mm=float(data.get("max_ae_mm", 0.0)),
+            )
+        except Exception:
             return None
 
     def load_all_runs(self) -> List[MeasurementRun]:
         """Load every run from JSON files, sorted by ``timestamp`` descending."""
         runs: List[MeasurementRun] = []
         for json_path in self.results_dir.glob("*.json"):
-            try:
-                with open(json_path, "r", encoding="utf-8") as fh:
-                    data: dict = json.load(fh)
-                data["holes"] = [
-                    HoleMeasurement(**h) for h in data.get("holes", [])
-                ]
-                runs.append(MeasurementRun(**data))
-            except (json.JSONDecodeError, TypeError, KeyError):
-                continue
+            run = self.load_run(json_path.stem)
+            if run is not None:
+                runs.append(run)
         runs.sort(key=lambda r: r.timestamp, reverse=True)
         return runs
 
@@ -301,6 +339,8 @@ class Storage:
                         hole.measured_mm,
                         hole.delta_mm,
                         run.model,
+                        getattr(run, "binarization_method", "Otsu"),
+                        getattr(run, "subpixel_method", "Sobel_Parabola"),
                         run.resolution,
                         run.height_profile,
                         run.calibration_profile_id,
