@@ -3,10 +3,14 @@ Main application window for the Hole Metrology desktop app.
 Clean, modern PySide6 UI with 4 dedicated pages including Camera & Optics Settings.
 """
 
+import cv2
+from datetime import datetime
+from pathlib import Path
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QPushButton, QStackedWidget, QComboBox
+    QLabel, QPushButton, QStackedWidget, QComboBox,
+    QLineEdit, QFileDialog, QMessageBox
 )
 from ui.theme import APP_STYLESHEET
 from ui.pages.live_page import LivePage
@@ -53,6 +57,27 @@ class MainWindow(QMainWindow):
         titles.addWidget(subtitle)
         header.addLayout(titles)
         header.addStretch(1)
+
+        # Capture path & quick capture toolbar
+        default_captures_dir = str(self.controller.root_dir / "data" / "captures")
+        self.edit_save_path = QLineEdit(default_captures_dir)
+        self.edit_save_path.setPlaceholderText("Path folder penyimpanan capture...")
+        self.edit_save_path.setToolTip("Path folder penyimpanan capture")
+        self.edit_save_path.setMinimumWidth(220)
+        header.addWidget(self.edit_save_path)
+
+        self.btn_browse_path = QPushButton("📁")
+        self.btn_browse_path.setObjectName("secondary")
+        self.btn_browse_path.setToolTip("Pilih folder penyimpanan capture")
+        self.btn_browse_path.clicked.connect(self._browse_save_path)
+        header.addWidget(self.btn_browse_path)
+
+        self.btn_capture = QPushButton("📷 Capture")
+        self.btn_capture.setObjectName("secondary")
+        self.btn_capture.setToolTip("Capture frame dan langsung simpan ke folder tujuan")
+        self.btn_capture.setStyleSheet("QPushButton#secondary { font-weight: 700; color: #1D4ED8; }")
+        self.btn_capture.clicked.connect(self._capture_frame)
+        header.addWidget(self.btn_capture)
 
         # Quick resolution dropdown in header
         self.combo_res = QComboBox()
@@ -172,6 +197,53 @@ class MainWindow(QMainWindow):
         self.lbl_status.style().polish(self.lbl_status)
         self.btn_camera.style().unpolish(self.btn_camera)
         self.btn_camera.style().polish(self.btn_camera)
+
+    def _browse_save_path(self):
+        curr_path = self.edit_save_path.text().strip() or str(self.controller.root_dir / "data" / "captures")
+        folder = QFileDialog.getExistingDirectory(self, "Pilih Folder Penyimpanan Capture", curr_path)
+        if folder:
+            self.edit_save_path.setText(folder)
+
+    def _capture_frame(self):
+        # Ambil frame terbaru dari controller
+        frame = self.controller.latest_frame
+        if frame is None:
+            # Fallback ke page yang mungkin menyimpan frame
+            for p in self.pages.values():
+                if hasattr(p, "latest_frame") and p.latest_frame is not None:
+                    frame = p.latest_frame
+                    break
+
+        if frame is None:
+            QMessageBox.warning(self, "Capture Gagal", "Kamera belum aktif atau belum ada frame yang diterima.")
+            return
+
+        save_dir_str = self.edit_save_path.text().strip()
+        if not save_dir_str:
+            save_dir_str = str(self.controller.root_dir / "data" / "captures")
+            self.edit_save_path.setText(save_dir_str)
+
+        save_dir = Path(save_dir_str)
+        try:
+            save_dir.mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            QMessageBox.critical(self, "Error Path", f"Gagal membuat folder penyimpanan:\n{e}")
+            return
+
+        h, w = frame.shape[:2]
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"capture_{w}x{h}_{timestamp}.png"
+        filepath = save_dir / filename
+
+        success = cv2.imwrite(str(filepath), frame)
+        if success:
+            QMessageBox.information(
+                self,
+                "Capture Berhasil",
+                f"Foto berhasil disimpan:\nNama: {filename}\nPath: {filepath}\nResolusi: {w}×{h}"
+            )
+        else:
+            QMessageBox.critical(self, "Error Simpan", f"Gagal menyimpan gambar ke:\n{filepath}")
 
     def closeEvent(self, event):
         self.controller.shutdown()

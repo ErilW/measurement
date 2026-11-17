@@ -36,6 +36,7 @@ class AppController(QObject):
         self.camera_connected = False
         self.actual_width = 0
         self.actual_height = 0
+        self.latest_frame = None
 
         # Core subsystems
         self.calibration = CalibrationManager(self.data_dir)
@@ -88,7 +89,7 @@ class AppController(QObject):
             initial_config=cfg,
             parent=self,
         )
-        self.camera_worker.frame_ready.connect(self.frame_ready.emit)
+        self.camera_worker.frame_ready.connect(self._on_frame_ready)
         self.camera_worker.connected.connect(self._on_worker_connected)
         self.camera_worker.camera_error.connect(self.camera_error.emit)
         self.camera_worker.autofocus_step.connect(self.autofocus_step.emit)
@@ -104,6 +105,10 @@ class AppController(QObject):
                 pass
             self.camera_worker = None
         self._set_camera_state(False, 0, 0)
+
+    def _on_frame_ready(self, frame, timestamp):
+        self.latest_frame = frame
+        self.frame_ready.emit(frame, timestamp)
 
     def _on_worker_connected(self, connected, actual_w, actual_h):
         self._set_camera_state(connected, actual_w, actual_h)
