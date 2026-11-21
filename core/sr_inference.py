@@ -1,12 +1,16 @@
 """Super-resolution model management and inference.
 
-Supports built-in modes (RAW, Bicubic) and uploaded PyTorch SR models
-from the families: EDSR, SwinIR, HAN, NLSN, Real-ESRGAN.
-All SR is ×4 scale.  The module works even without PyTorch installed —
-torch-dependent paths fall back to bicubic interpolation.
+Built-in modes: RAW and Bicubic.  The five official experiment models
+(EDSR, SwinIR, RCAN, HAT, Real-ESRGAN) run through the Kaggle-identical
+engine in :mod:`core.sr_engine`: official repositories at locked
+commits, official weights, strict load, executed as a subprocess.
+Official-model failures raise — they are NEVER silently replaced by
+bicubic output.  Uploaded custom PyTorch models remain supported via
+the legacy registry path.
 """
 
 import json
+import os
 import shutil
 from pathlib import Path
 from dataclasses import dataclass, asdict
@@ -17,7 +21,8 @@ import numpy as np
 
 
 BUILTIN: List[str] = ["RAW", "Bicubic"]
-SR_FAMILIES: List[str] = ["EDSR", "SwinIR", "HAN", "NLSN", "Real-ESRGAN"]
+OFFICIAL_MODELS: List[str] = ["EDSR", "SwinIR", "RCAN", "HAT", "Real-ESRGAN"]
+SR_FAMILIES: List[str] = list(OFFICIAL_MODELS)
 
 
 @dataclass
@@ -42,6 +47,14 @@ class SRInference:
         """
         self.models_dir: Path = models_dir
         self.models_dir.mkdir(parents=True, exist_ok=True)
+        # Engine cache (official repos + weights) for the five official
+        # models; override with env SR_ENGINE_WORK if needed.
+        self.engine_work_dir: Path = Path(
+            os.environ.get(
+                "SR_ENGINE_WORK", str(self.models_dir / "sr_engine_work")
+            )
+        )
+        self.log = None  # optional callable(str) for engine log lines
         self.registry_path: Path = self.models_dir / "registry.json"
         self.registry: Dict[str, SRModelInfo] = {}
         self._torch_models: dict = {}  # cached loaded PyTorch model objects
@@ -156,12 +169,22 @@ class SRInference:
             SRModelInfo(name="RAW", family="builtin", pt_path="", scale=4, loaded=True),
             SRModelInfo(name="Bicubic", family="builtin", pt_path="", scale=4, loaded=True),
         ]
-        registered = sorted(self.registry.values(), key=lambda m: m.name)
-        return builtins + list(registered)
+        officials = [
+            SRModelInfo(name=m, family=m, pt_path="", scale=4, loaded=True)
+            for m in OFFICIAL_MODELS
+        ]
+        registered = sorted(
+            (m for m in self.registry.values() if m.name not in OFFICIAL_MODELS),
+            key=lambda m: m.name,
+        )
+        return builtins + officials + list(registered)
 
     def get_all_model_names(self) -> List[str]:
-        """Return ``["RAW", "Bicubic"]`` followed by sorted registered names."""
-        return BUILTIN + sorted(self.registry.keys())
+        """RAW, Bicubic, the five official engine models, then uploads."""
+        extras = sorted(
+            n for n in self.registry.keys() if n not in OFFICIAL_MODELS
+        )
+        return BUILTIN + list(OFFICIAL_MODELS) + extras
 
     # ------------------------------------------------------------------
     # Inference
@@ -184,7 +207,14 @@ class SRInference:
         if model_name == "Bicubic":
             return self._bicubic_upscale(image)
 
-        # Torch-based model
+        if model_name in OFFICIAL_MODELS:
+            # Official experiment model: Kaggle-identical engine.
+            # Failure raises RuntimeError — no bicubic substitution,
+            # because a silent fallback would corrupt measurements.
+            out = self.apply_sr_batch({"image.png": image}, model_name)
+            return out["image.png"]
+
+        # Uploaded custom model (legacy registry path)
         info = self.registry.get(model_name)
         if info is None or not info.loaded:
             print(
@@ -205,6 +235,27 @@ class SRInference:
                 f"— falling back to Bicubic."
             )
             return self._bicubic_upscale(image)
+
+    def apply_sr_batch(
+        self, images: Dict[str, np.ndarray], model_name: str
+    ) -> Dict[str, np.ndarray]:
+        """Apply one model to many BGR images at once.
+
+        For official models this runs the engine a single time for the
+        whole batch (weights load once).  Keys are file names used only
+        for staging; the returned dict carries the same keys.
+        """
+        if model_name == "RAW":
+            return dict(images)
+        if model_name == "Bicubic":
+            return {k: self._bicubic_upscale(v) for k, v in images.items()}
+        if model_name in OFFICIAL_MODELS:
+            from core.sr_engine.runner import run_engine_batch
+
+            return run_engine_batch(
+                model_name, images, self.engine_work_dir, log=self.log
+            )
+        return {k: self.apply_sr(v, model_name) for k, v in images.items()}
 
     # ------------------------------------------------------------------
     # Internal helpers

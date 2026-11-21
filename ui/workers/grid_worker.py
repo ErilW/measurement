@@ -189,12 +189,25 @@ class GridSearchWorker(QThread):
                     break
 
                 sr_scale = 1 if model_name == "RAW" else 4
-                sr_crops = []
-                for hp in hole_patches:
-                    if hp["crop"] is None or hp["crop"].size == 0:
-                        sr_crops.append(None)
-                    else:
-                        sr_crops.append(self.sr.apply_sr(hp["crop"], model_name))
+                # Satu panggilan batch per model: engine resmi memuat
+                # bobot sekali untuk semua crop. Kegagalan model
+                # dilaporkan terbuka dan crop model itu ditandai tidak
+                # valid, BUKAN diganti bicubic diam-diam.
+                sr_crops = [None] * len(hole_patches)
+                batch = {}
+                for i, hp in enumerate(hole_patches):
+                    if hp["crop"] is not None and hp["crop"].size:
+                        batch[f"crop_{i}.png"] = hp["crop"]
+                if batch:
+                    try:
+                        done = self.sr.apply_sr_batch(batch, model_name)
+                        for key, img in done.items():
+                            sr_crops[int(key[5:-4])] = img
+                    except Exception as exc:
+                        self.progress.emit(
+                            current_step, total_combinations,
+                            f"ERROR model {model_name}: {exc}",
+                        )
 
                 for bin_m in self.bin_methods:
                     if self._is_cancelled:

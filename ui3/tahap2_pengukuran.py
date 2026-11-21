@@ -41,6 +41,7 @@ import cv2
 import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -604,7 +605,21 @@ class Tahap2Pengukuran(QWidget):
             QMessageBox.information(self, "Kondisi Citra", "Lakukan S1 dulu.")
             return
         self.model_name = self.cmb_model.currentText()
-        self.processed = self.ctx.sr.apply_sr(base, self.model_name)
+        self.lbl_s3.setText(
+            f"Memproses {self.model_name} (engine resmi, unduh bobot "
+            "bila pertama kali; bisa beberapa menit)..."
+        )
+        QApplication.processEvents()
+        try:
+            self.processed = self.ctx.sr.apply_sr(base, self.model_name)
+        except Exception as exc:
+            self.processed = None
+            self.lbl_s3.setText(f"{self.model_name} GAGAL: {exc}")
+            QMessageBox.critical(
+                self, "Kondisi Citra Gagal",
+                f"Model {self.model_name} gagal dijalankan.\n\n{exc}",
+            )
+            return
         self.scale = self.processed.shape[1] / base.shape[1]
         h, w = self.processed.shape[:2]
         self.lbl_s3.setText(

@@ -1,0 +1,115 @@
+"""Jembatan app -> engine SR Kaggle (core/sr_engine).
+
+Menjalankan inference model resmi (EDSR, SwinIR, RCAN, HAT, Real-ESRGAN)
+persis seperti kernel Kaggle misi: script engine dirangkai oleh build.py
+dari _common.py + potongan model yang byte-identik dengan misi, lalu
+dijalankan sebagai subprocess Python terpisah. Repo resmi dan bobot
+resmi diunduh sekali ke work_dir lalu dipakai ulang dari cache.
+
+Gambar dipertukarkan lewat file PNG di folder staging di dalam
+work_dir (tulis cv2.imwrite, baca cv2.imread) supaya jalur pikselnya
+sama dengan jalur file di Kaggle.
+
+Kegagalan TIDAK pernah diganti hasil lain: fungsi ini melempar
+RuntimeError berisi potongan log engine.
+"""
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from . import build as _build
+
+MODELS = ["EDSR", "SwinIR", "RCAN", "HAT", "Real-ESRGAN"]
+_ENGINE_DIR = Path(__file__).resolve().parent
+
+
+def _python_exe() -> str:
+    return os.environ.get("SR_ENGINE_PYTHON") or sys.executable
+
+
+def run_engine_batch(model, images, work_dir, log=None):
+    """Jalankan satu model atas banyak gambar sekaligus.
+
+    Args:
+        model: salah satu dari MODELS.
+        images: dict nama -> np.ndarray BGR uint8.
+        work_dir: folder kerja engine (cache repo + bobot + staging).
+        log: callable(str) untuk meneruskan baris log engine, opsional.
+
+    Returns:
+        dict nama -> np.ndarray BGR uint8 hasil x4.
+
+    Raises:
+        RuntimeError: bila engine gagal (log disertakan di pesan).
+    """
+    if model not in MODELS:
+        raise ValueError(f"model engine tidak dikenal: {model}")
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    staging = work_dir / "staging_in"
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True)
+    for name, img in images.items():
+        if img is None or img.size == 0:
+            raise ValueError(f"gambar kosong untuk '{name}'")
+        cv2.imwrite(str(staging / name), img)
+
+    assembled = _build.assemble(model)
+    if model == "EDSR":
+        script = assembled  # path ke edsr_script.py, dipakai apa adanya
+    else:
+        script_path = work_dir / f"script_{model}.py"
+        script_path.write_text(assembled, encoding="utf-8")
+        script = str(script_path)
+    out_dir = work_dir / "output"
+
+    env = dict(os.environ)
+    env["SR_WORK_DIR"] = str(work_dir)
+    env["SR_INPUT_DIR"] = str(staging)
+    if not shutil.which("wget"):
+        env["PATH"] = str(_ENGINE_DIR / "shims") + os.pathsep + env.get("PATH", "")
+
+    if log:
+        log(f"[sr_engine] {model}: menjalankan engine "
+            f"({len(images)} gambar, python={_python_exe()})")
+    proc = subprocess.Popen(
+        [_python_exe(), script],
+        cwd=str(work_dir), env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, bufsize=1,
+    )
+    tail = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        line = line.rstrip("\n")
+        tail.append(line)
+        if len(tail) > 40:
+            tail.pop(0)
+        if log:
+            log(f"[sr_engine] {line}")
+    rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(
+            f"Engine SR {model} gagal (rc={rc}). Log terakhir:\n"
+            + "\n".join(tail[-15:])
+        )
+
+    results = {}
+    for name in images:
+        p = out_dir / name
+        if not p.exists():
+            raise RuntimeError(
+                f"Engine SR {model} tidak menghasilkan keluaran untuk "
+                f"'{name}'. Log terakhir:\n" + "\n".join(tail[-15:])
+            )
+        img = cv2.imread(str(p), cv2.IMREAD_COLOR)
+        if img is None:
+            raise RuntimeError(f"Keluaran engine tidak terbaca: {p}")
+        results[name] = img
+    return results

@@ -1,3 +1,9 @@
 PySide6>=6.7
 opencv-contrib-python>=4.9
 numpy>=1.26
+# Engine SR resmi (core/sr_engine, kode identik kernel Kaggle):
+# inference berjalan sebagai subprocess Python dengan paket ini.
+torch
+torchvision
+timm
+einops
