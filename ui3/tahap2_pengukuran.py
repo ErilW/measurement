@@ -1,0 +1,534 @@
+"""Tahap 2 - Pengukuran, 5 subtahap:
+
+    S1 Akuisisi        : ambil frame kamera atau muat citra dari file.
+                         Bila profil aktif berdomain "undistorted" dan
+                         K/D tersedia, citra di-undistort dulu (sama
+                         seperti halaman live lama).
+    S2 Deteksi + ID    : deteksi plat + lubang, lalu ID dipasang dari
+                         registrasi secara anti-rotasi
+                         (core.plate_detection.assign_registered_ids).
+                         Tanpa registrasi, ID = urutan baca dan diberi
+                         label peringatan (tidak aman orientasi).
+    S3 Kondisi Citra   : RAW / Bicubic / model SR (core.sr_inference).
+    S4 Pengukuran      : MIC (ukuran fungsional, core.mic) atau fit
+                         lingkaran LS subpiksel (object_measurement).
+                         Keduanya selalu dihitung; yang dipilih yang
+                         disimpan.
+    S5 Hasil & Simpan  : susun MeasurementRun, simpan via core.storage.
+
+Catatan skala SR: bila citra di-upscale x4 di S3, homografi diskalakan
+menjadi H_eff = H @ diag(1/s, 1/s, 1) supaya pemetaan piksel hasil SR
+ke mm tetap benar (diameter dinormalkan ke piksel native).
+"""
+
+import json
+from datetime import datetime
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.mic import measure_hole_mic
+from core.plate_detection import assign_registered_ids, detect_plate_and_holes
+from core.storage import HoleMeasurement, MeasurementRun
+from object_measurement import ObjectMeasurement
+from ui.widgets.camera_view import CameraView
+
+
+class Tahap2Pengukuran(QWidget):
+    def __init__(self, ctx) -> None:
+        super().__init__()
+        self.ctx = ctx
+
+        self.image = None        # citra asli (native), BGR
+        self.work = None         # citra kerja (sesudah undistort bila perlu)
+        self.image_source = ""
+        self.holes = []          # blob live hasil deteksi (koordinat citra kerja)
+        self.assignments = None  # hasil assign_registered_ids, atau None
+        self.registration = None
+        self.processed = None    # citra sesudah S3
+        self.scale = 1.0
+        self.model_name = "RAW"
+        self.method = "MIC"
+        self.results = []
+
+        root = QVBoxLayout(self)
+        root.addWidget(QLabel("<b>Tahap 2 - Pengukuran</b>"))
+
+        self.view = CameraView("PRATINJAU")
+        root.addWidget(self.view, 1)
+
+        # ── S1 Akuisisi ──────────────────────────────────────────────
+        g1 = QGroupBox("S1 - Akuisisi")
+        l1 = QHBoxLayout(g1)
+        self.btn_grab = QPushButton("Ambil Frame Kamera")
+        self.btn_grab.clicked.connect(self._grab_frame)
+        self.btn_load = QPushButton("Muat Citra dari File...")
+        self.btn_load.clicked.connect(self._load_file)
+        self.chk_live = QCheckBox("Preview live")
+        self.chk_live.toggled.connect(self._toggle_live)
+        self.lbl_s1 = QLabel("belum ada citra")
+        l1.addWidget(self.btn_grab)
+        l1.addWidget(self.btn_load)
+        l1.addWidget(self.chk_live)
+        l1.addWidget(self.lbl_s1, 1)
+        root.addWidget(g1)
+
+        # ── S2 Deteksi + ID ──────────────────────────────────────────
+        g2 = QGroupBox("S2 - Deteksi Plat + Lubang + Pasang ID")
+        l2 = QHBoxLayout(g2)
+        l2.addWidget(QLabel("Registrasi:"))
+        self.cmb_reg = QComboBox()
+        self.cmb_reg.addItem("Tanpa registrasi (urutan baca)", None)
+        reg_dir = self.ctx.data_dir / "registrations"
+        if reg_dir.exists():
+            for sub in sorted(reg_dir.iterdir()):
+                reg_json = sub / "registration.json"
+                if reg_json.exists():
+                    self.cmb_reg.addItem(sub.name, str(reg_json))
+        self.btn_detect = QPushButton("Deteksi + Pasang ID")
+        self.btn_detect.clicked.connect(self._detect)
+        self.lbl_s2 = QLabel("-")
+        l2.addWidget(self.cmb_reg)
+        l2.addWidget(self.btn_detect)
+        l2.addWidget(self.lbl_s2, 1)
+        root.addWidget(g2)
+
+        # ── S3 Kondisi Citra ─────────────────────────────────────────
+        g3 = QGroupBox("S3 - Kondisi Citra (SR)")
+        l3 = QHBoxLayout(g3)
+        self.cmb_model = QComboBox()
+        self.cmb_model.addItems(self.ctx.sr.get_all_model_names())
+        self.btn_sr = QPushButton("Terapkan")
+        self.btn_sr.clicked.connect(self._apply_condition)
+        self.lbl_s3 = QLabel("-")
+        l3.addWidget(QLabel("Model:"))
+        l3.addWidget(self.cmb_model)
+        l3.addWidget(self.btn_sr)
+        l3.addWidget(self.lbl_s3, 1)
+        root.addWidget(g3)
+
+        # ── S4 Pengukuran ────────────────────────────────────────────
+        g4 = QGroupBox("S4 - Pengukuran Lubang")
+        l4 = QVBoxLayout(g4)
+        row4 = QHBoxLayout()
+        row4.addWidget(QLabel("Metode:"))
+        self.cmb_method = QComboBox()
+        self.cmb_method.addItems(
+            ["MIC (ukuran fungsional)", "Fit LS Subpiksel"]
+        )
+        self.cmb_method.currentIndexChanged.connect(
+            lambda i: setattr(self, "method", "MIC" if i == 0 else "FIT")
+        )
+        row4.addWidget(self.cmb_method)
+        self.btn_measure = QPushButton("Ukur Semua Lubang")
+        self.btn_measure.clicked.connect(self._measure)
+        self.lbl_s4 = QLabel("butuh profil kalibrasi aktif berisi H")
+        row4.addWidget(self.btn_measure)
+        row4.addWidget(self.lbl_s4, 1)
+        l4.addLayout(row4)
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(
+            ["ID", "Pusat px", "D terpilih (mm)", "D metode lain (mm)",
+             "Nominal (mm)", "Status"]
+        )
+        self.table.horizontalHeader().setStretchLastSection(True)
+        l4.addWidget(self.table)
+        root.addWidget(g4, 1)
+
+        # ── S5 Hasil & Simpan ────────────────────────────────────────
+        g5 = QGroupBox("S5 - Hasil & Simpan")
+        l5 = QHBoxLayout(g5)
+        l5.addWidget(QLabel("Nama plat:"))
+        self.edt_plate = QLineEdit("Plat UI")
+        l5.addWidget(self.edt_plate)
+        l5.addWidget(QLabel("Toleransi (mm):"))
+        self.spn_tol = QDoubleSpinBox()
+        self.spn_tol.setRange(0.01, 5.0)
+        self.spn_tol.setSingleStep(0.05)
+        self.spn_tol.setValue(0.20)
+        l5.addWidget(self.spn_tol)
+        self.btn_save = QPushButton("Simpan Run")
+        self.btn_save.clicked.connect(self._save_run)
+        l5.addWidget(self.btn_save)
+        self.lbl_s5 = QLabel("-")
+        l5.addWidget(self.lbl_s5, 1)
+        root.addWidget(g5)
+
+    # ── K/D helpers ──────────────────────────────────────────────────
+    def _resolve_KD(self, profile):
+        """K, D dari profil aktif; fallback file intrinsik di root."""
+        if profile is not None and profile.camera_matrix is not None \
+                and profile.dist_coeffs is not None:
+            return (
+                np.array(profile.camera_matrix, dtype=np.float64).reshape(3, 3),
+                np.array(profile.dist_coeffs, dtype=np.float64).ravel(),
+            )
+        path = Path(self.ctx.root_dir) / "camera_intrinsic_calibration.json"
+        if path.exists():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                return (
+                    np.array(data["camera_matrix"], dtype=np.float64),
+                    np.array(data["dist_coeffs"], dtype=np.float64),
+                )
+            except (ValueError, KeyError):
+                pass
+        return None, None
+
+    # ── S1 ───────────────────────────────────────────────────────────
+    def _toggle_live(self, on: bool) -> None:
+        if on:
+            self.ctx.controller.frame_ready.connect(self._on_live_frame)
+        else:
+            try:
+                self.ctx.controller.frame_ready.disconnect(self._on_live_frame)
+            except RuntimeError:
+                pass
+
+    def _on_live_frame(self, frame, _ts) -> None:
+        self.view.set_frame(frame)
+
+    def _set_image(self, image, source: str) -> None:
+        self.image = image
+        self.image_source = source
+        profile = self.ctx.controller.get_active_profile()
+        note = ""
+        self.work = image
+        if profile is not None and profile.coordinate_domain == "undistorted":
+            K, D = self._resolve_KD(profile)
+            if K is not None:
+                self.work = cv2.undistort(image, K, D)
+                note = " | di-undistort (domain profil: undistorted)"
+            else:
+                note = " | PERINGATAN: profil undistorted tapi K/D tidak ada"
+        self.holes = []
+        self.assignments = None
+        self.registration = None
+        self.processed = None
+        self.results = []
+        self.table.setRowCount(0)
+        h, w = image.shape[:2]
+        self.lbl_s1.setText(f"{source}: {w}x{h}{note}")
+        self.lbl_s2.setText("-")
+        self.lbl_s3.setText("-")
+        self.lbl_s4.setText("-")
+        self.lbl_s5.setText("-")
+        self.view.set_frame(self.work)
+
+    def _grab_frame(self) -> None:
+        frame = self.ctx.controller.latest_frame
+        if frame is None:
+            QMessageBox.information(
+                self, "Akuisisi",
+                "Belum ada frame. Jalankan kamera dulu dari sidebar.",
+            )
+            return
+        self._set_image(frame.copy(), "kamera")
+
+    def _load_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Pilih citra plat", "", "Citra (*.png *.jpg *.jpeg *.bmp)"
+        )
+        if not path:
+            return
+        image = cv2.imread(path)
+        if image is None:
+            QMessageBox.warning(self, "Akuisisi", "Citra tidak bisa dibaca.")
+            return
+        self._set_image(image, path)
+
+    # ── S2 ───────────────────────────────────────────────────────────
+    def _detect(self) -> None:
+        if self.work is None:
+            QMessageBox.information(self, "Deteksi", "Lakukan S1 dulu.")
+            return
+        detection = detect_plate_and_holes(self.work)
+        if detection.get("error"):
+            self.lbl_s2.setText(f"gagal: {detection['error']}")
+            return
+        self.holes = detection["holes"]
+        overlay = self.work.copy()
+        labels = {}
+        reg_path = self.cmb_reg.currentData()
+        self.assignments = None
+        self.registration = None
+        if reg_path:
+            try:
+                self.registration = json.loads(
+                    Path(reg_path).read_text(encoding="utf-8")
+                )
+            except ValueError:
+                self.registration = None
+        if self.registration is not None:
+            res = assign_registered_ids(self.registration, detection)
+            self.assignments = res["assignments"]
+            for entry in self.assignments:
+                if entry["live_index"] is not None:
+                    labels[entry["live_index"]] = entry["hole_id"]
+            status = res["message"]
+            if res["ambiguous"]:
+                status += " | AMBIGU: orientasi/ID tidak unik, periksa manual!"
+            self.edt_plate.setText(
+                self.registration.get("plate_name", self.edt_plate.text())
+            )
+        else:
+            status = (
+                f"{len(self.holes)} lubang, ID urutan baca "
+                "(TIDAK aman orientasi: putar plat = ID ikut berputar)"
+            )
+        for i, hole in enumerate(self.holes):
+            cx, cy = int(hole["center"][0]), int(hole["center"][1])
+            r = int(hole["radius"])
+            label = labels.get(i, f"L{i + 1}" if self.assignments is None else "?")
+            cv2.circle(overlay, (cx, cy), r, (0, 255, 0), 3)
+            cv2.putText(
+                overlay, label, (cx + r + 4, cy),
+                cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 0), 3,
+            )
+        self.view.set_frame(overlay)
+        self.lbl_s2.setText(status)
+
+    # ── S3 ───────────────────────────────────────────────────────────
+    def _apply_condition(self) -> None:
+        if self.work is None:
+            QMessageBox.information(self, "Kondisi Citra", "Lakukan S1 dulu.")
+            return
+        self.model_name = self.cmb_model.currentText()
+        self.processed = self.ctx.sr.apply_sr(self.work, self.model_name)
+        self.scale = self.processed.shape[1] / self.work.shape[1]
+        h, w = self.processed.shape[:2]
+        self.lbl_s3.setText(
+            f"{self.model_name}: keluaran {w}x{h} (skala x{self.scale:.0f})"
+        )
+        self.view.set_frame(self.processed)
+
+    # ── S4 ───────────────────────────────────────────────────────────
+    def _targets(self):
+        """Daftar (hole_id, blob, nominal_preset) yang akan diukur."""
+        out = []
+        if self.assignments is not None:
+            for entry in self.assignments:
+                if entry["live_index"] is not None:
+                    out.append((
+                        entry["hole_id"],
+                        self.holes[entry["live_index"]],
+                        entry["nominal_mm"],
+                    ))
+        else:
+            for i, blob in enumerate(self.holes):
+                out.append((f"L{i + 1}", blob, None))
+        return out
+
+    def _measure(self) -> None:
+        if self.work is None or not self.holes:
+            QMessageBox.information(self, "Pengukuran", "Lakukan S1 dan S2 dulu.")
+            return
+        if self.processed is None:
+            self.processed = self.work
+            self.scale = 1.0
+            self.model_name = "RAW"
+        profile = self.ctx.controller.get_active_profile()
+        manager = self.ctx.calibration_manager
+        if profile is None or manager.get_H(profile) is None:
+            QMessageBox.warning(
+                self, "Pengukuran",
+                "Tidak ada profil kalibrasi aktif berisi H. "
+                "Aktifkan profil di Tahap 1.",
+            )
+            return
+        H = manager.get_H(profile)
+        H_inv = np.linalg.inv(H)  # hitung dari H, jangan percaya H_inv tersimpan
+        s = self.scale
+        H_eff = H @ np.diag([1.0 / s, 1.0 / s, 1.0])
+        H_eff_inv = np.diag([s, s, 1.0]) @ H_inv
+        measurer = ObjectMeasurement(H_eff, H_eff_inv)
+
+        def to_mm(center_proc, radius_proc):
+            c = np.array([center_proc[0], center_proc[1], 1.0])
+            px = np.array([center_proc[0] + radius_proc, center_proc[1], 1.0])
+            py = np.array([center_proc[0], center_proc[1] + radius_proc, 1.0])
+            mc = H_eff @ c
+            mx = H_eff @ px
+            my = H_eff @ py
+            mc = mc / mc[2]
+            mx = mx / mx[2]
+            my = my / my[2]
+            return float(np.hypot(*(mx[:2] - mc[:2])) + np.hypot(*(my[:2] - mc[:2])))
+
+        targets = self._targets()
+        self.results = []
+        self.table.setRowCount(len(targets))
+        ok = 0
+        for row, (hole_id, blob, nominal_preset) in enumerate(targets):
+            cx, cy = blob["center"]
+            r = blob["radius"]
+            cxp, cyp, rp = cx * s, cy * s, r * s
+
+            # MIC pada citra terproses
+            half = 2.2 * rp
+            x0 = max(0, int(cxp - half))
+            y0 = max(0, int(cyp - half))
+            x1 = min(self.processed.shape[1], int(cxp + half))
+            y1 = min(self.processed.shape[0], int(cyp + half))
+            mic = measure_hole_mic(
+                self.processed, roi=(x0, y0, x1 - x0, y1 - y0)
+            )
+            mic_mm = mic_px_native = None
+            if not mic.get("error"):
+                mic_mm = to_mm(
+                    (mic["center_x"], mic["center_y"]), mic["radius_px"]
+                )
+                mic_px_native = mic["diameter_px"] / s
+
+            # Fit LS subpiksel pada citra terproses
+            fx0 = max(0, int(cxp - 1.6 * rp))
+            fy0 = max(0, int(cyp - 1.6 * rp))
+            fx1 = min(self.processed.shape[1], int(cxp + 1.6 * rp))
+            fy1 = min(self.processed.shape[0], int(cyp + 1.6 * rp))
+            fit = measurer.measure_hole(
+                self.processed, roi=(fx0, fy0, fx1 - fx0, fy1 - fy0),
+                method="subpixel",
+            )
+            fit_mm = None
+            if fit and not fit.get("error"):
+                fit_mm = float(fit["diameter_mm"])
+
+            if self.method == "MIC":
+                chosen_mm, chosen_px, other_mm = mic_mm, mic_px_native, fit_mm
+            else:
+                chosen_mm, other_mm = fit_mm, mic_mm
+                chosen_px = None
+                if fit_mm is not None:
+                    # diameter px native dari skala lokal H di pusat lubang
+                    pa = H @ np.array([cx, cy, 1.0])
+                    pb = H @ np.array([cx + 10.0, cy, 1.0])
+                    pa = pa / pa[2]
+                    pb = pb / pb[2]
+                    local = float(np.hypot(*(pb[:2] - pa[:2])) / 10.0)
+                    chosen_px = fit_mm / local if local > 0 else 0.0
+
+            if chosen_mm is None:
+                self._set_row(
+                    row, hole_id, cx, cy, None, other_mm, nominal_preset,
+                    "GAGAL ukur",
+                )
+                self.results.append({"hole_id": hole_id, "error": "ukur gagal"})
+                continue
+            self._set_row(
+                row, hole_id, cx, cy, chosen_mm, other_mm, nominal_preset,
+                "TERUKUR",
+            )
+            self.results.append({
+                "hole_id": hole_id,
+                "center_x_px": float(cx),
+                "center_y_px": float(cy),
+                "diameter_mm": float(chosen_mm),
+                "diameter_px": float(chosen_px or 0.0),
+                "mic_mm": mic_mm,
+                "fit_mm": fit_mm,
+            })
+            ok += 1
+        self.lbl_s4.setText(
+            f"{ok}/{len(targets)} lubang terukur (metode: {self.method})"
+        )
+
+    def _set_row(self, row, hole_id, cx, cy, d_mm, other_mm, nominal, status):
+        items = [
+            hole_id,
+            f"({cx:.0f}, {cy:.0f})",
+            f"{d_mm:.4f}" if d_mm is not None else "-",
+            f"{other_mm:.4f}" if other_mm is not None else "-",
+            f"{nominal:.3f}" if nominal else "",
+            status,
+        ]
+        for c, v in enumerate(items):
+            item = QTableWidgetItem(v)
+            if c != 4:
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self.table.setItem(row, c, item)
+
+    # ── S5 ───────────────────────────────────────────────────────────
+    def _save_run(self) -> None:
+        profile = self.ctx.controller.get_active_profile()
+        measured = [r for r in self.results if "diameter_mm" in r]
+        if not measured:
+            QMessageBox.information(self, "Simpan", "Belum ada hasil S4.")
+            return
+        tol = self.spn_tol.value()
+        holes_out = []
+        skipped = 0
+        for r in measured:
+            row = next(
+                i for i in range(self.table.rowCount())
+                if self.table.item(i, 0).text() == r["hole_id"]
+            )
+            nom_item = self.table.item(row, 4)
+            try:
+                nominal = float(nom_item.text()) if nom_item else 0.0
+            except ValueError:
+                nominal = 0.0
+            if nominal <= 0:
+                skipped += 1
+                continue
+            delta = r["diameter_mm"] - nominal
+            holes_out.append(HoleMeasurement(
+                hole_id=r["hole_id"],
+                hole_name=r["hole_id"],
+                nominal_mm=nominal,
+                measured_mm=r["diameter_mm"],
+                delta_mm=delta,
+                center_x_px=r["center_x_px"],
+                center_y_px=r["center_y_px"],
+                diameter_px=r["diameter_px"],
+                status="PASS" if abs(delta) <= tol else "FAIL",
+                subpixel_method="MIC" if self.method == "MIC" else "Sobel_Parabola",
+            ))
+        if not holes_out:
+            QMessageBox.warning(
+                self, "Simpan",
+                "Isi kolom Nominal (mm) minimal untuk satu lubang dulu.",
+            )
+            return
+        now = datetime.now()
+        run = MeasurementRun(
+            run_id=f"RUN_{now.strftime('%Y%m%d_%H%M%S')}",
+            timestamp=now.isoformat(timespec="seconds"),
+            plate_id=(
+                self.registration.get("registration_id", "PLATE_UI3")
+                if self.registration else "PLATE_UI3"
+            ),
+            plate_name=self.edt_plate.text().strip() or "Plat UI",
+            model=self.model_name,
+            resolution=f"{self.image.shape[1]}x{self.image.shape[0]}",
+            height_profile=profile.height_label if profile else "-",
+            calibration_profile_id=profile.profile_id if profile else "-",
+            tolerance_mm=tol,
+            holes=holes_out,
+        )
+        path = self.ctx.storage.save_run(run)
+        msg = (
+            f"Tersimpan: {path.name} | {len(holes_out)} lubang"
+            f" | Bias {run.bias_mm:+.4f} | MAE {run.mae_mm:.4f}"
+            f" | SD {run.sd_mm:.4f} | MaxAE {run.max_ae_mm:.4f} mm"
+        )
+        if skipped:
+            msg += f" | {skipped} lubang dilewati (nominal kosong)"
+        self.lbl_s5.setText(msg)

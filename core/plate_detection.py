@@ -123,3 +123,347 @@ def map_reference_holes_to_live(
                          dtype=np.float32).reshape(-1, 1, 2)
     projected = cv2.perspectiveTransform(centers, transform).reshape(-1, 2)
     return [(float(x), float(y)) for x, y in projected]
+
+
+# ----------------------------------------------------------------------
+# Orientation-safe registered ID assignment (added for the 3-stage UI)
+#
+# The plain map_reference_holes_to_live() above orders both plate quads
+# starting at the image's top-left corner. If the plate is placed
+# rotated (90/180/270 deg), that start corner is a different physical
+# corner and the projection lands rotated: for symmetric hole layouts
+# IDs can be silently swapped. The helpers below remove that failure
+# mode: they try every cyclic rotation of the live quad (or, when the
+# registration has no plate polygon, match the hole-centre pattern
+# itself) and report ambiguity instead of guessing.
+# ----------------------------------------------------------------------
+
+
+def _expected_sizes(registration: dict, live_holes: list) -> List[float]:
+    """Expected hole sizes (px) from a registration.
+
+    Registrations are inconsistent in the wild: some holes carry
+    ``size``, others only ``radius``. Derive size = 2 * radius when
+    ``size`` is absent instead of silently falling back to whatever
+    live blob happens to be nearest.
+    """
+    sizes = []
+    fallback = float(np.median([h["size"] for h in live_holes])) if live_holes else 40.0
+    for hole in registration.get("holes", []):
+        if hole.get("size"):
+            sizes.append(float(hole["size"]))
+        elif hole.get("radius"):
+            sizes.append(2.0 * float(hole["radius"]))
+        else:
+            sizes.append(fallback)
+    return sizes
+
+
+def _global_match(
+    projected: List[Tuple[float, float]],
+    live_holes: list,
+    expected_sizes: List[float],
+) -> Dict[int, int]:
+    """One-to-one matching, globally greedy by ascending distance.
+
+    Unlike an in-order greedy pass, a hole processed late cannot have
+    its blob stolen by an earlier hole with a worse distance.
+    Returns {registration_index: live_index}.
+    """
+    pairs = []
+    for i, (px, py) in enumerate(projected):
+        gate = max(12.0, 0.65 * expected_sizes[i])
+        for j, blob in enumerate(live_holes):
+            d = float(np.hypot(blob["center"][0] - px, blob["center"][1] - py))
+            if d <= gate:
+                pairs.append((d, i, j))
+    pairs.sort(key=lambda t: t[0])
+    used_i, used_j, out = set(), set(), {}
+    for _d, i, j in pairs:
+        if i in used_i or j in used_j:
+            continue
+        out[i] = j
+        used_i.add(i)
+        used_j.add(j)
+    return out
+
+
+def _match_score(
+    matched: Dict[int, int],
+    projected: List[Tuple[float, float]],
+    live_holes: list,
+) -> Tuple[int, float]:
+    """(matched count, mean distance) — more matches wins, then lower distance."""
+    if not matched:
+        return 0, float("inf")
+    dists = [
+        float(np.hypot(
+            live_holes[j]["center"][0] - projected[i][0],
+            live_holes[j]["center"][1] - projected[i][1],
+        ))
+        for i, j in matched.items()
+    ]
+    return len(matched), float(np.mean(dists))
+
+
+def map_reference_oriented(
+    registration: dict,
+    live_plate_contour: np.ndarray,
+    live_holes: list,
+) -> Optional[dict]:
+    """Project registered centres trying all 4 live-quad rotations.
+
+    Returns a dict with ``centers`` (projected, registration order),
+    ``matched`` ({reg_idx: live_idx}), ``rotation_deg`` and
+    ``ambiguous`` (True when another rotation scores nearly as well,
+    meaning the layout cannot disambiguate orientation by itself).
+    """
+    reference_polygon = registration.get("plate_boundary_polygon") or []
+    holes = registration.get("holes") or []
+    if len(reference_polygon) < 4 or live_plate_contour is None or not holes:
+        return None
+    ref_contour = np.asarray(
+        reference_polygon, dtype=np.float32
+    ).reshape(-1, 1, 2)
+    ref_quad = _ordered_plate_quad(ref_contour)
+    live_quad = _ordered_plate_quad(live_plate_contour)
+    centers = np.asarray(
+        [h.get("center", [0, 0]) for h in holes], dtype=np.float32
+    ).reshape(-1, 1, 2)
+    expected = _expected_sizes(registration, live_holes)
+
+    results = []
+    for k in range(4):
+        rolled = np.roll(live_quad, -k, axis=0)
+        transform = cv2.getPerspectiveTransform(ref_quad, rolled)
+        if not np.isfinite(transform).all():
+            continue
+        projected = cv2.perspectiveTransform(centers, transform).reshape(-1, 2)
+        projected = [(float(x), float(y)) for x, y in projected]
+        matched = _global_match(projected, live_holes, expected)
+        count, mean_d = _match_score(matched, projected, live_holes)
+        results.append({
+            "rotation_deg": k * 90,
+            "centers": projected,
+            "matched": matched,
+            "count": count,
+            "mean_dist": mean_d,
+        })
+    if not results:
+        return None
+    results.sort(key=lambda r: (-r["count"], r["mean_dist"]))
+    best = results[0]
+    ambiguous = False
+    if len(results) > 1:
+        second = results[1]
+        if (
+            second["count"] == best["count"]
+            and second["mean_dist"] <= best["mean_dist"] * 1.15 + 2.0
+            and second["matched"] != best["matched"]
+        ):
+            ambiguous = True
+    return {
+        "centers": best["centers"],
+        "matched": best["matched"],
+        "rotation_deg": best["rotation_deg"],
+        "ambiguous": ambiguous,
+        "count": best["count"],
+        "mean_dist": best["mean_dist"],
+    }
+
+
+def match_hole_pattern(
+    ref_centers: List[Tuple[float, float]],
+    live_centers: List[Tuple[float, float]],
+    ratio_tol: float = 0.05,
+) -> Optional[dict]:
+    """Match two hole-centre patterns without any plate polygon.
+
+    Finds the affine alignment reference -> live whose supporting
+    triangle has matching side ratios (rotation/scale invariant),
+    then verifies by inlier count over all points. Used for
+    registrations that predate the plate_boundary_polygon field.
+
+    Returns ``{"mapping": {ref_idx: live_idx}, "inliers": int,
+    "ambiguous": bool}`` or ``None``.
+    """
+    ref = np.asarray(ref_centers, dtype=np.float64)
+    live = np.asarray(live_centers, dtype=np.float64)
+    if len(ref) < 3 or len(live) < 3:
+        return None
+
+    def _nn_scale(pts: np.ndarray) -> float:
+        d = np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=2)
+        np.fill_diagonal(d, np.inf)
+        return float(np.median(d.min(axis=1)))
+
+    gate = max(10.0, 0.30 * _nn_scale(live))
+
+    # Reference triangle: most spread-out triple (stable geometry).
+    centroid = ref.mean(axis=0)
+    i0 = int(np.argmax(np.linalg.norm(ref - centroid, axis=1)))
+    i1 = int(np.argmax(np.linalg.norm(ref - ref[i0], axis=1)))
+    line = ref[i1] - ref[i0]
+    rel = ref - ref[i0]
+    cross_z = line[0] * rel[:, 1] - line[1] * rel[:, 0]  # 2D cross (z-component)
+    dists = np.abs(cross_z) / (np.linalg.norm(line) + 1e-9)
+    i2 = int(np.argmax(dists))
+    tri_ref_idx = [i0, i1, i2]
+    tri_ref = ref[tri_ref_idx]
+    ref_sides = sorted([
+        float(np.linalg.norm(tri_ref[0] - tri_ref[1])),
+        float(np.linalg.norm(tri_ref[1] - tri_ref[2])),
+        float(np.linalg.norm(tri_ref[2] - tri_ref[0])),
+    ])
+    if ref_sides[0] <= 0:
+        return None
+    ref_ratios = np.array(ref_sides) / ref_sides[2]
+
+    candidates = []
+    n = len(live)
+    for a in range(n):
+        for b in range(a + 1, n):
+            for c in range(b + 1, n):
+                tri = live[[a, b, c]]
+                sides = sorted([
+                    float(np.linalg.norm(tri[0] - tri[1])),
+                    float(np.linalg.norm(tri[1] - tri[2])),
+                    float(np.linalg.norm(tri[2] - tri[0])),
+                ])
+                if sides[0] <= 0:
+                    continue
+                ratios = np.array(sides) / sides[2]
+                if np.max(np.abs(ratios - ref_ratios)) > ratio_tol:
+                    continue
+                candidates.append((a, b, c))
+    if not candidates:
+        return None
+
+    import itertools
+
+    scored = []
+    for cand in candidates:
+        live_tri = live[list(cand)]
+        for perm in itertools.permutations(range(3)):
+            src = tri_ref.astype(np.float32)
+            dst = live_tri[list(perm)].astype(np.float32)
+            affine = cv2.getAffineTransform(src, dst)
+            proj = ref @ affine[:, :2].T + affine[:, 2]
+            d = np.linalg.norm(live[None, :, :] - proj[:, None, :], axis=2)
+            nearest = d.argmin(axis=1)
+            dist = d[np.arange(len(ref)), nearest]
+            inl = dist <= gate
+            if inl.sum() < 3:
+                continue
+            rms = float(np.sqrt(np.mean(dist[inl] ** 2)))
+            scored.append((int(inl.sum()), rms, affine, nearest, dist))
+    if not scored:
+        return None
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    best = scored[0]
+    ambiguous = False
+    if len(scored) > 1:
+        second = scored[1]
+        if second[0] == best[0] and second[1] <= best[1] * 1.15 + 1.0:
+            if not np.array_equal(second[3], best[3]):
+                ambiguous = True
+    _count, _rms, _affine, nearest, dist = best
+    mapping = {
+        i: int(nearest[i])
+        for i in range(len(ref))
+        if dist[i] <= gate
+    }
+    # Enforce one-to-one: keep the closest claim per live point.
+    by_live: Dict[int, Tuple[float, int]] = {}
+    for i, j in mapping.items():
+        if j not in by_live or dist[i] < by_live[j][0]:
+            by_live[j] = (float(dist[i]), i)
+    mapping = {i: j for j, (_d, i) in by_live.items()}
+    return {
+        "mapping": mapping,
+        "inliers": len(mapping),
+        "ambiguous": ambiguous,
+    }
+
+
+def assign_registered_ids(registration: dict, detection: dict) -> dict:
+    """Assign registration hole IDs to live detections, orientation-safe.
+
+    Returns a dict:
+        ``assignments``: list aligned with registration holes, each
+            ``{hole_id, name, nominal_mm, live_index|None,
+            projected_center|None}``
+        ``mode``: ``"polygon"`` | ``"pattern"``
+        ``rotation_deg``: detected plate rotation (polygon mode)
+        ``ambiguous``: True when orientation/ID assignment is not
+            uniquely determined — the caller must surface this, never
+            silently trust the IDs.
+        ``message``: human-readable summary.
+    """
+    reg_holes = registration.get("holes") or []
+    live_holes = detection.get("holes") or []
+    assignments = []
+    polygon = registration.get("plate_boundary_polygon") or []
+
+    def _blank(i: int, hole: dict) -> dict:
+        return {
+            "hole_id": hole.get("hole_id", f"H{i + 1:02d}"),
+            "name": hole.get("name", hole.get("hole_id", f"H{i + 1:02d}")),
+            "nominal_mm": hole.get("nominal_mm"),
+            "live_index": None,
+            "projected_center": None,
+        }
+
+    if len(polygon) >= 4 and detection.get("plate_contour") is not None:
+        result = map_reference_oriented(
+            registration, detection["plate_contour"], live_holes
+        )
+        if result is not None:
+            for i, hole in enumerate(reg_holes):
+                entry = _blank(i, hole)
+                entry["projected_center"] = result["centers"][i]
+                if i in result["matched"]:
+                    entry["live_index"] = result["matched"][i]
+                assignments.append(entry)
+            return {
+                "assignments": assignments,
+                "mode": "polygon",
+                "rotation_deg": result["rotation_deg"],
+                "ambiguous": result["ambiguous"],
+                "message": (
+                    f"Mode polygon, rotasi plat {result['rotation_deg']} deg, "
+                    f"{result['count']}/{len(reg_holes)} lubang terpasang."
+                ),
+            }
+
+    # Fallback: match the centre pattern itself (no polygon stored).
+    ref_centers = [tuple(h.get("center", (0, 0))) for h in reg_holes]
+    live_centers = [tuple(b["center"]) for b in live_holes]
+    pat = match_hole_pattern(ref_centers, live_centers) if len(reg_holes) >= 3 else None
+    if pat is not None:
+        for i, hole in enumerate(reg_holes):
+            entry = _blank(i, hole)
+            if i in pat["mapping"]:
+                entry["live_index"] = pat["mapping"][i]
+                entry["projected_center"] = live_centers[pat["mapping"][i]]
+            assignments.append(entry)
+        return {
+            "assignments": assignments,
+            "mode": "pattern",
+            "rotation_deg": None,
+            "ambiguous": pat["ambiguous"],
+            "message": (
+                f"Mode pola titik (registrasi tanpa polygon), "
+                f"{pat['inliers']}/{len(reg_holes)} lubang terpasang."
+            ),
+        }
+
+    for i, hole in enumerate(reg_holes):
+        assignments.append(_blank(i, hole))
+    return {
+        "assignments": assignments,
+        "mode": "none",
+        "rotation_deg": None,
+        "ambiguous": True,
+        "message": "Pemasangan ID gagal: pola lubang tidak cocok dengan registrasi.",
+    }

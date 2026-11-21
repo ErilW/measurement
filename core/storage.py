@@ -135,7 +135,9 @@ class Storage:
 
         run.bias_mm = float(np.mean(deltas))
         run.mae_mm = float(np.mean(abs_deltas))
-        run.sd_mm = float(np.std(deltas, ddof=0))
+        # Sample standard deviation (ddof=1), matching the manuscript's
+        # metric definition in Bab 2.1.5. A single hole has no spread.
+        run.sd_mm = float(np.std(deltas, ddof=1)) if len(deltas) > 1 else 0.0
         run.max_ae_mm = float(np.max(abs_deltas))
 
     # ------------------------------------------------------------------
