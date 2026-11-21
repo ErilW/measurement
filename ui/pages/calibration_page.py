@@ -24,7 +24,6 @@ from PySide6.QtWidgets import (
 from core.calibration_manager import CalibrationProfile
 from core.chessboard_calibration import (
     calibrate_intrinsics,
-    calibrate_scale_multi,
     chessboard_scale,
     find_chessboard,
     planar_homography,
@@ -414,28 +413,42 @@ class CalibrationPage(QWidget):
         if not self.views:
             QMessageBox.warning(self, "No Views", "Kumpulkan minimal 1 view papan dulu (Capture View dari kamera atau foto).")
             return
-        result = calibrate_scale_multi(self.views, self._square(), self._pattern())
-        rows, lines = [], []
-        for i, per in enumerate(result["per_image"], 1):
+        # Pool in ONE resolution domain: a view's mm/px belongs to
+        # that view's own resolution (a 3072-wide DNG reads ~2x the
+        # mm/px of a 6144-wide JPG of the same scene). Each scale is
+        # normalised to the first view's resolution before pooling;
+        # averaging raw scales across resolutions would produce a
+        # number that is wrong for every view.
+        ref_h, ref_w = self.views[0].shape[:2]
+        rows = []
+        normalised = []
+        for i, view in enumerate(self.views, 1):
+            per = chessboard_scale(view, self._square(), self._pattern())
+            vh, vw = view.shape[:2]
             if "scale_mm_per_px" in per:
-                lines.append(f"View {i}: {per['scale_mm_per_px']:.5f} mm/px ({per['n_corners']} sudut)")
-                rows.append((f"View {i}", f"{per['scale_mm_per_px']:.5f} mm/px"))
+                norm = per["scale_mm_per_px"] * (vw / float(ref_w))
+                normalised.append(norm)
+                rows.append((
+                    f"View {i} ({vw}x{vh})",
+                    f"{per['scale_mm_per_px']:.5f} mm/px"
+                    + (f" → {norm:.5f} di {ref_w}x{ref_h}" if vw != ref_w else ""),
+                ))
             else:
-                lines.append(f"View {i}: ✗ {per['error']}")
-                rows.append((f"View {i}", "✗ tidak terdeteksi"))
-        if result["scale_mm_per_px"] is None:
+                rows.append((f"View {i} ({vw}x{vh})", "✗ tidak terdeteksi"))
+        if not normalised:
             self._set_results(rows)
             self.lbl_status.setText("Kalibrasi simple gagal: tidak ada view dengan papan terdeteksi.")
             return
+        pooled = float(np.median(normalised))
         p = self._ensure_profile(self.views[0])
-        p.scale_mm_per_px = float(result["scale_mm_per_px"])
+        p.scale_mm_per_px = pooled
         path = self.controller.calibration.save_profile(p)
         self._update_banner(p)
-        rows.append(("Skala gabungan", f"{p.scale_mm_per_px:.5f} mm/px (median {result['n_ok']} view)"))
+        rows.append(("Skala gabungan", f"{pooled:.5f} mm/px (median {len(normalised)} view @ {ref_w}x{ref_h})"))
         self._set_results(rows)
         self.lbl_status.setText(
-            f"✓ Skala gabungan {p.scale_mm_per_px:.5f} mm/px dari {result['n_ok']} view, "
-            f"disimpan ke profil '{p.height_label}' ({path.name})."
+            f"✓ Skala gabungan {pooled:.5f} mm/px dari {len(normalised)} view "
+            f"(dinormalkan ke {ref_w}x{ref_h}), disimpan ke profil '{p.height_label}' ({path.name})."
         )
 
     def run_intrinsics(self):
