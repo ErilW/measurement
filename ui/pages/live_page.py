@@ -1,3 +1,4 @@
+import os
 import uuid
 import hashlib
 import json
@@ -12,7 +13,7 @@ from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QFrame,
     QTableWidget, QTableWidgetItem, QHeaderView, QComboBox, QDoubleSpinBox,
     QMessageBox, QFileDialog, QTabWidget, QCheckBox, QProgressBar, QGroupBox,
-    QScrollArea
+    QScrollArea, QTreeWidget, QTreeWidgetItem
 )
 
 from ui.widgets.camera_view import CameraView
@@ -27,7 +28,14 @@ from core.metrology_algorithms import (
     fit_circle_least_squares,
 )
 from ui.workers.grid_worker import GridSearchWorker
-from core.plate_detection import detect_plate_and_holes, map_reference_holes_to_live
+from core.plate_detection import (
+    detect_plate_and_holes, map_reference_holes_to_live,
+    assign_registered_ids, assign_ids_canonical, transfer_ids_to_live,
+    rectify_plate, detect_holes_rectified,
+)
+from core.mic import measure_hole_mic
+
+MEASURE_METHODS = ["MIC (ukuran fungsional)", "Fit LS (kontur)"]
 
 
 class LivePage(QWidget):
@@ -41,6 +49,10 @@ class LivePage(QWidget):
         self.current_registration_path: Optional[Path] = None
         self.latest_frame = None
         self.last_annotated_frame = None
+        # Folder image mode: when a file is picked in the tree, it (not
+        # the camera) feeds the center view and the inspection.
+        self.use_file_image = False
+        self.file_image_path: Optional[Path] = None
         self.grid_worker = None
         self.grid_runs_history: List[MeasurementRun] = []
         self.last_grid_csv_path: Optional[str] = None
@@ -123,6 +135,34 @@ class LivePage(QWidget):
         tele_layout.addWidget(self.lbl_tele_holes)
 
         left.addWidget(telemetry_frame)
+
+        # ── Far left: folder image tree (camera alternative) ─────
+        tree_frame = QFrame()
+        tree_frame.setObjectName("panel")
+        tree_layout = QVBoxLayout(tree_frame)
+        tree_layout.setContentsMargins(10, 10, 10, 10)
+        tree_layout.setSpacing(8)
+        lbl_tree = QLabel("FOLDER GAMBAR")
+        lbl_tree.setObjectName("section")
+        tree_layout.addWidget(lbl_tree)
+        self.btn_load_folder = QPushButton("📁 Muat Folder…")
+        self.btn_load_folder.setObjectName("secondary")
+        self.btn_load_folder.clicked.connect(self._load_image_folder)
+        tree_layout.addWidget(self.btn_load_folder)
+        self.btn_camera_mode = QPushButton("📷 Mode Kamera")
+        self.btn_camera_mode.setObjectName("secondary")
+        self.btn_camera_mode.clicked.connect(self._back_to_camera)
+        tree_layout.addWidget(self.btn_camera_mode)
+        self.tree_images = QTreeWidget()
+        self.tree_images.setHeaderLabel("Klik gambar untuk membuka")
+        self.tree_images.itemClicked.connect(self._on_tree_item_clicked)
+        tree_layout.addWidget(self.tree_images, 1)
+        self.lbl_file_status = QLabel("Sumber: kamera")
+        self.lbl_file_status.setWordWrap(True)
+        self.lbl_file_status.setObjectName("muted")
+        tree_layout.addWidget(self.lbl_file_status)
+        root.addWidget(tree_frame, 2)
+
         root.addLayout(left, 6)
 
         # ── Right: Metrology Controls, Model Selector, Results & Grid Search ──
@@ -197,22 +237,17 @@ class LivePage(QWidget):
         bs_layout.addLayout(row_s1)
 
         row_s2 = QHBoxLayout()
-        row_s2.addWidget(QLabel("Binarization:"))
-        self.combo_single_bin = QComboBox()
-        self.combo_single_bin.addItems(BINARIZATION_METHODS)
-        row_s2.addWidget(self.combo_single_bin, 1)
-
-        row_s2.addWidget(QLabel("Subpixel:"))
-        self.combo_single_subpix = QComboBox()
-        self.combo_single_subpix.addItems(SUBPIXEL_METHODS)
-        row_s2.addWidget(self.combo_single_subpix, 1)
+        row_s2.addWidget(QLabel("Metode Ukur:"))
+        self.combo_method = QComboBox()
+        self.combo_method.addItems(MEASURE_METHODS)
+        row_s2.addWidget(self.combo_method, 1)
         bs_layout.addLayout(row_s2)
 
         ts_layout.addWidget(box_single)
 
         self.table_live = QTableWidget(0, 8)
         self.table_live.setHorizontalHeaderLabels([
-            "Hole ID", "Nominal mm", "Measured mm", "Delta mm", "Model", "Subpixel", "Height", "Status"
+            "Hole ID", "Nominal mm", "Measured mm", "Delta mm", "Model", "Metode", "Height", "Status"
         ])
         self.table_live.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.table_live.horizontalHeader().setStretchLastSection(True)
@@ -473,9 +508,66 @@ class LivePage(QWidget):
         )
 
     def _on_frame(self, frame: np.ndarray, timestamp: float):
+        if self.use_file_image:
+            return  # a picked file, not the camera, owns the view
         self.latest_frame = frame
         if self.last_annotated_frame is None:
             self.camera.set_frame(frame)
+
+    # ─────────────────────────────────────────────────────────────────
+    # Folder image tree
+    # ─────────────────────────────────────────────────────────────────
+    _IMG_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
+
+    def _load_image_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Pilih Folder Gambar")
+        if not folder:
+            return
+        root_path = Path(folder)
+        self.tree_images.clear()
+        root_item = QTreeWidgetItem(self.tree_images, [root_path.name])
+        root_item.setData(0, Qt.UserRole, str(root_path))
+        count = 0
+        for dirpath, dirnames, filenames in os.walk(root_path):
+            dirnames.sort()
+            rel = Path(dirpath).relative_to(root_path)
+            parent_item = root_item
+            if str(rel) != ".":
+                parent_item = QTreeWidgetItem(root_item, [str(rel)])
+                parent_item.setData(0, Qt.UserRole, str(dirpath))
+            for name in sorted(filenames):
+                if Path(name).suffix.lower() in self._IMG_EXTS:
+                    item = QTreeWidgetItem(parent_item, [name])
+                    item.setData(0, Qt.UserRole, str(Path(dirpath) / name))
+                    count += 1
+        self.tree_images.expandToDepth(1)
+        self.lbl_file_status.setText(
+            f"Folder: {root_path.name} ({count} gambar). Klik satu gambar "
+            "untuk membukanya di tampilan tengah."
+        )
+
+    def _on_tree_item_clicked(self, item, column):
+        path = item.data(0, Qt.UserRole)
+        if not path or Path(path).is_dir():
+            return
+        image = cv2.imread(path)
+        if image is None:
+            QMessageBox.warning(self, "Image Error", f"Tidak bisa membaca {path}")
+            return
+        self.use_file_image = True
+        self.file_image_path = Path(path)
+        self.latest_frame = image
+        self.last_annotated_frame = None
+        self.camera.set_frame(image)
+        h, w = image.shape[:2]
+        self.lbl_file_status.setText(f"Sumber: file {Path(path).name} ({w}x{h})")
+        self._update_active_calibration()
+
+    def _back_to_camera(self):
+        self.use_file_image = False
+        self.file_image_path = None
+        self.last_annotated_frame = None
+        self.lbl_file_status.setText("Sumber: kamera")
 
     def _open_model_dialog(self):
         dlg = ModelUploadDialog(self.controller.sr, self)
@@ -733,177 +825,208 @@ class LivePage(QWidget):
     # ─────────────────────────────────────────────────────────────────
     # Single Run Inspection
     # ─────────────────────────────────────────────────────────────────
-    def inspect_current_frame(self):
-        """Inspect using registration's RAW pixel coordinate domain.
+    def _resolve_scale(self):
+        """Return (scale_mm_per_px, profile) for the selected profile.
 
-        Registration centers are captured from the raw camera frame. Keep ROI
-        extraction in that same domain, then undistort only the extracted edge
-        points before applying the profile homography (which is defined in the
-        undistorted pixel domain).
+        Prefers the profile's stored simple scale; falls back to a
+        local scale derived from its planar homography H at the frame
+        centre. Returns (None, profile) when neither exists.
+        """
+        prof = self._selected_calibration_profile()
+        if prof is None and self.current_registration:
+            bound_id = self.current_registration.get("calibration_profile_id")
+            if bound_id:
+                prof = self.controller.calibration.load_profile(bound_id)
+        if prof is None:
+            return None, None
+        if getattr(prof, "scale_mm_per_px", 0.0):
+            return float(prof.scale_mm_per_px), prof
+        H = self.controller.calibration.get_H(prof)
+        if H is not None:
+            H = np.asarray(H, dtype=np.float64).reshape(3, 3)
+            if self.latest_frame is not None:
+                fh, fw = self.latest_frame.shape[:2]
+            else:
+                fw, fh = prof.resolution_w, prof.resolution_h
+            centre = np.array([fw / 2.0, fh / 2.0])
+            probe = np.array(
+                [[centre], [centre + (10.0, 0.0)], [centre + (0.0, 10.0)]],
+                dtype=np.float32,
+            )
+            mm = cv2.perspectiveTransform(probe, H.astype(np.float32)).reshape(-1, 2)
+            scale = 0.5 * (
+                float(np.linalg.norm(mm[1] - mm[0])) / 10.0
+                + float(np.linalg.norm(mm[2] - mm[0])) / 10.0
+            )
+            if scale > 0:
+                return scale, prof
+        return None, prof
+
+    def inspect_current_frame(self):
+        """Measurement flow: detect plate, match its orientation with
+        the master, match hole IDs, then per hole: crop the detected
+        circle, enhance the crop with the selected SR model, pick the
+        edge with the selected method, and read the diameter.
         """
         if self.latest_frame is None:
-            QMessageBox.warning(self, "No Live Feed", "Camera feed is not running.")
+            QMessageBox.warning(
+                self, "No Image",
+                "Camera feed is not running and no file image is selected.",
+            )
             return
-
         if not self.current_registration:
             QMessageBox.warning(
                 self, "No Plate Registration",
-                "Please load a Plate Registration JSON first before inspecting."
+                "Please load a Plate Registration JSON first before inspecting.",
             )
             return
 
         model_name = self.combo_model.currentText()
-        bin_method = self.combo_single_bin.currentText()
-        sub_method = self.combo_single_subpix.currentText()
+        method = self.combo_method.currentText()
         tolerance = self.spin_tolerance.value()
 
-        prof = self._get_program_calibration()
-        if prof is None:
+        scale, prof = self._resolve_scale()
+        if scale is None:
+            QMessageBox.critical(
+                self, "Calibration Missing",
+                "Profil kalibrasi terpilih tidak punya skala mm/px. Buat "
+                "kalibrasi simple (multi foto) di halaman Calibration, "
+                "atau pilih profil planar yang memiliki H.",
+            )
             return
 
-        try:
-            K = self.controller.calibration.get_K(prof)
-            D = self.controller.calibration.get_D(prof)
-            H = self.controller.calibration.get_H(prof)
-            if K is None or D is None or H is None:
-                raise ValueError("Bound calibration must contain valid K, D, and H.")
-            K = np.asarray(K, dtype=np.float64).reshape(3, 3)
-            D = np.asarray(D, dtype=np.float64).reshape(-1)
-            H = np.asarray(H, dtype=np.float64).reshape(3, 3)
-            if not (np.isfinite(K).all() and np.isfinite(D).all() and np.isfinite(H).all()):
-                raise ValueError("Calibration contains non-finite values.")
-        except Exception as exc:
-            QMessageBox.critical(self, "Invalid Calibration", str(exc))
-            return
-
-        # Re-run the exact same plate silhouette + hole blob detector used by
-        # Register Plate. Never measure at stale absolute registration pixels.
         frame = self.latest_frame.copy()
         annotated = frame.copy()
         img_h, img_w = frame.shape[:2]
-        holes = self.current_registration.get("holes", [])
-        detection_cfg = self.current_registration.get("detection_parameters", {})
-        detection = detect_plate_and_holes(
-            frame,
-            min_area=float(detection_cfg.get("min_area", 30.0)),
-            max_area=float(detection_cfg.get("max_area", 2000000.0)),
-        )
-        if detection["plate_contour"] is None:
+        reg = self.current_registration
+        cfg = reg.get("detection_parameters", {})
+        min_area = float(cfg.get("min_area", 30.0))
+        max_area = float(cfg.get("max_area", 2000000.0))
+
+        detection = detect_plate_and_holes(frame, min_area=min_area, max_area=max_area)
+        if not detection["holes"]:
             QMessageBox.warning(
-                self, "Plate Detection Failed",
-                "The live frame does not contain a valid dark plate silhouette. "
-                "No hole measurements were generated."
+                self, "Detection Failed",
+                detection["error"] or "Tidak ada lubang terdeteksi pada gambar ini.",
             )
             return
 
-        projected_centers = map_reference_holes_to_live(
-            self.current_registration, detection["plate_contour"]
-        )
-        if projected_centers is None or len(projected_centers) != len(holes):
+        # ── Orientation + ID matching against the master ────────────
+        assignments = None
+        match_note = ""
+        ambiguous = False
+        if reg.get("canonical") and reg.get("canonical_size") \
+                and detection["plate_contour"] is not None:
+            W, H = (int(v) for v in reg["canonical_size"])
+            warped, M, _ = rectify_plate(
+                frame, detection["plate_contour"], out_size=(W, H)
+            )
+            if warped is not None:
+                aligned = detect_holes_rectified(warped, min_area, max_area)
+                canon = assign_ids_canonical(reg, aligned, W, H)
+                transferred = transfer_ids_to_live(
+                    reg, canon, M, detection["holes"]
+                )
+                if transferred is not None:
+                    assignments = transferred["assignments"]
+                    match_note = transferred["message"]
+                    ambiguous = bool(transferred["ambiguous"])
+        if assignments is None:
+            res = assign_registered_ids(reg, detection)
+            assignments = res["assignments"]
+            match_note = res["message"]
+            ambiguous = bool(res["ambiguous"])
+
+        matched_n = sum(1 for a in assignments if a["live_index"] is not None)
+        if matched_n == 0:
             QMessageBox.warning(
                 self, "Registration Matching Failed",
-                "The registration has no usable plate boundary polygon or its geometry "
-                "could not be mapped to the live plate. Re-register the plate."
+                f"{match_note} Tidak ada ID yang terpasang; pengukuran dibatalkan.",
             )
             return
-
-        live_blobs = detection["holes"]
-        # One-to-one matching: each live blob can satisfy at most one registered hole.
-        available = set(range(len(live_blobs)))
-        matched = {}
-        for index, expected in enumerate(projected_centers):
-            if not available:
-                matched[index] = None
-                continue
-            nearest = min(
-                available,
-                key=lambda j: float(np.hypot(
-                    live_blobs[j]["center"][0] - expected[0],
-                    live_blobs[j]["center"][1] - expected[1]
-                ))
+        if ambiguous:
+            reply = QMessageBox.question(
+                self, "Orientasi Ambigu",
+                f"{match_note}\n\nOrientasi plat tidak dapat ditentukan "
+                "secara unik dari pola lubangnya, jadi pemasangan ID bisa "
+                "tertukar. Tetap lanjutkan pengukuran?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
             )
-            expected_size = float(holes[index].get("size", live_blobs[nearest]["size"]))
-            match_limit = max(12.0, expected_size * 0.65)
-            distance = float(np.hypot(
-                live_blobs[nearest]["center"][0] - expected[0],
-                live_blobs[nearest]["center"][1] - expected[1]
-            ))
-            if distance <= match_limit:
-                matched[index] = live_blobs[nearest]
-                available.remove(nearest)
-            else:
-                matched[index] = None
+            if reply != QMessageBox.Yes:
+                return
 
+        # ── Per hole: crop -> SR -> edge method -> measure ──────────
         meas_list = []
         deltas = []
         invalid_count = 0
 
-        for r, hole_data in enumerate(holes):
-            hid = hole_data.get("hole_id", f"H{r+1:02d}")
-            hname = hole_data.get("name", hid)
-            nom = float(hole_data.get("nominal_mm", 10.0))
-            blob = matched.get(r)
+        for entry in assignments:
+            hid = entry["hole_id"]
+            hname = entry["name"]
+            nom = float(entry["nominal_mm"] or 10.0)
+            blob = (
+                detection["holes"][entry["live_index"]]
+                if entry["live_index"] is not None else None
+            )
             measured_d_mm = 0.0
             valid_measurement = False
 
             if blob is not None:
                 raw_cx, raw_cy = map(float, blob["center"])
                 size_px = float(blob["size"])
-                raw_radius = max(5.0, size_px / 2.0)
-                margin = max(12, int(np.ceil(raw_radius * 1.5)))
+                raw_radius = max(5.0, float(blob["radius"]))
+            else:
+                pc = entry["projected_center"] or (0.0, 0.0)
+                raw_cx, raw_cy = float(pc[0]), float(pc[1])
+                size_px = 0.0
+                raw_radius = 10.0
+
+            if blob is not None:
+                margin = raw_radius * 1.6 + 10.0
                 x1 = max(0, int(np.floor(raw_cx - margin)))
                 y1 = max(0, int(np.floor(raw_cy - margin)))
                 x2 = min(img_w, int(np.ceil(raw_cx + margin)))
                 y2 = min(img_h, int(np.ceil(raw_cy + margin)))
                 crop = frame[y1:y2, x1:x2]
-
                 if crop.size and crop.shape[0] >= 10 and crop.shape[1] >= 10:
-                    sr_scale = 1 if model_name == "RAW" else 4
                     try:
                         sr_crop = self.controller.sr.apply_sr(crop, model_name)
-                        gray_crop = (
-                            cv2.cvtColor(sr_crop, cv2.COLOR_BGR2GRAY)
-                            if len(sr_crop.shape) == 3 else sr_crop
-                        )
-                        binary_crop = apply_binarization(gray_crop, method=bin_method)
-                        expected_center = (
-                            (raw_cx - x1) * sr_scale,
-                            (raw_cy - y1) * sr_scale,
-                        )
-                        best_cnt = find_best_hole_contour(
-                            binary_crop,
-                            min_area=30.0,
-                            expected_center=expected_center,
-                            expected_diameter=size_px * sr_scale,
-                        )
-                        if best_cnt is not None:
-                            sub_pts = extract_subpixel_points(
-                                gray_crop, best_cnt, method=sub_method
-                            )
-                            if len(sub_pts) >= 5:
-                                raw_u = x1 + sub_pts[:, 0] / float(sr_scale)
-                                raw_v = y1 + sub_pts[:, 1] / float(sr_scale)
-                                pts_raw = np.column_stack([raw_u, raw_v]).astype(
-                                    np.float32
-                                ).reshape(-1, 1, 2)
-                                pts_undistorted = cv2.undistortPoints(
-                                    pts_raw, K, D, P=K
+                        factor = sr_crop.shape[1] / float(crop.shape[1])
+                        if method.startswith("MIC"):
+                            res_mic = measure_hole_mic(sr_crop)
+                            if "diameter_px" in res_mic:
+                                measured_d_mm = (
+                                    float(res_mic["diameter_px"]) / factor * scale
                                 )
-                                pts_mm = cv2.perspectiveTransform(
-                                    pts_undistorted, H
-                                ).reshape(-1, 2)
-                                fit_res = fit_circle_least_squares(pts_mm)
-                                if fit_res is not None and np.isfinite(fit_res["diameter"]):
-                                    measured_d_mm = float(fit_res["diameter"])
+                                valid_measurement = measured_d_mm > 0.0
+                        else:  # Fit LS (kontur)
+                            gray_crop = (
+                                cv2.cvtColor(sr_crop, cv2.COLOR_BGR2GRAY)
+                                if sr_crop.ndim == 3 else sr_crop
+                            )
+                            _, binary_crop = cv2.threshold(
+                                gray_crop, 0, 255,
+                                cv2.THRESH_BINARY + cv2.THRESH_OTSU,
+                            )
+                            best_cnt = find_best_hole_contour(
+                                binary_crop,
+                                min_area=30.0,
+                                expected_center=(
+                                    (raw_cx - x1) * factor, (raw_cy - y1) * factor
+                                ),
+                                expected_diameter=size_px * factor,
+                            )
+                            if best_cnt is not None:
+                                fit = fit_circle_least_squares(
+                                    best_cnt.reshape(-1, 2).astype(np.float64)
+                                )
+                                if fit is not None and np.isfinite(fit["diameter"]):
+                                    measured_d_mm = (
+                                        float(fit["diameter"]) / factor * scale
+                                    )
                                     valid_measurement = measured_d_mm > 0.0
                     except Exception as exc:
                         print(f"[Inspection] {hid} failed: {exc}")
-            else:
-                # No blob matched this registered hole: do not run metrology on a
-                # stale or guessed ROI.
-                raw_cx, raw_cy = projected_centers[r]
-                size_px = float(hole_data.get("size", 0.0))
-                raw_radius = max(5.0, size_px / 2.0)
 
             if valid_measurement:
                 delta_d = measured_d_mm - nom
@@ -912,8 +1035,6 @@ class LivePage(QWidget):
                 status_color = (0, 220, 90) if status == "PASS" else (0, 0, 255)
                 label = f"{hname}: {measured_d_mm:.3f} mm (d{delta_d:+.3f})"
             else:
-                # Do not turn the registration's approximate pixel size into a
-                # fabricated measurement when edge extraction or circle fitting fails.
                 delta_d = float("nan")
                 status = "INVALID"
                 status_color = (0, 165, 255)
@@ -922,19 +1043,19 @@ class LivePage(QWidget):
 
             cv2.circle(
                 annotated, (int(round(raw_cx)), int(round(raw_cy))),
-                int(round(raw_radius)), status_color, 2
+                int(round(raw_radius)), status_color, 2,
             )
             cv2.circle(
                 annotated, (int(round(raw_cx)), int(round(raw_cy))),
-                3, status_color, -1
+                3, status_color, -1,
             )
             cv2.putText(
                 annotated, label,
                 (int(round(raw_cx - raw_radius)), int(round(raw_cy + raw_radius + 22))),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.65, status_color, 2
+                cv2.FONT_HERSHEY_SIMPLEX, 0.65, status_color, 2,
             )
 
-            hm = HoleMeasurement(
+            meas_list.append(HoleMeasurement(
                 hole_id=hid,
                 hole_name=hname,
                 nominal_mm=nom,
@@ -944,10 +1065,9 @@ class LivePage(QWidget):
                 center_y_px=raw_cy,
                 diameter_px=size_px,
                 status=status,
-                binarization_method=bin_method,
-                subpixel_method=sub_method,
-            )
-            meas_list.append(hm)
+                binarization_method="—",
+                subpixel_method=method,
+            ))
 
         self.table_live.setRowCount(len(meas_list))
         for r, hm in enumerate(meas_list):
@@ -960,9 +1080,10 @@ class LivePage(QWidget):
                 f"{hm.delta_mm:+.3f}" if np.isfinite(hm.delta_mm) else "—"
             ))
             self.table_live.setItem(r, 4, QTableWidgetItem(model_name))
-            self.table_live.setItem(r, 5, QTableWidgetItem(sub_method))
-            self.table_live.setItem(r, 6, QTableWidgetItem(prof.height_label))
-
+            self.table_live.setItem(r, 5, QTableWidgetItem(method))
+            self.table_live.setItem(r, 6, QTableWidgetItem(
+                prof.height_label if prof is not None else "—"
+            ))
             st_item = QTableWidgetItem(hm.status)
             st_item.setForeground(
                 Qt.darkGreen if hm.status == "PASS"
@@ -976,11 +1097,12 @@ class LivePage(QWidget):
         if deltas:
             bias = float(np.mean(deltas))
             mae = float(np.mean(np.abs(deltas)))
-            sd = float(np.std(deltas))
+            sd = float(np.std(deltas, ddof=1)) if len(deltas) > 1 else 0.0
             max_ae = float(np.max(np.abs(deltas)))
             self.lbl_stats_summary.setText(
-                f"Valid: {len(deltas)}/{len(meas_list)} | Bias: {bias:+.4f} mm | "
-                f"MAE: {mae:.4f} mm | SD: {sd:.4f} mm | MaxAE: {max_ae:.4f} mm"
+                f"{match_note} | Valid: {len(deltas)}/{len(meas_list)} | "
+                f"Bias: {bias:+.4f} mm | MAE: {mae:.4f} mm | "
+                f"SD: {sd:.4f} mm | MaxAE: {max_ae:.4f} mm"
             )
         else:
             bias = mae = sd = max_ae = 0.0
@@ -989,8 +1111,8 @@ class LivePage(QWidget):
             )
 
         run_id = f"RUN_{uuid.uuid4().hex[:8].upper()}"
-        plate_id = self.current_registration.get("registration_id", "PLATE_01")
-        plate_name = self.current_registration.get("plate_name", plate_id)
+        plate_id = reg.get("registration_id", "PLATE_01")
+        plate_name = reg.get("plate_name", plate_id)
 
         run = MeasurementRun(
             run_id=run_id,
@@ -998,11 +1120,11 @@ class LivePage(QWidget):
             plate_id=plate_id,
             plate_name=plate_name,
             model=model_name,
-            binarization_method=bin_method,
-            subpixel_method=sub_method,
+            binarization_method="—",
+            subpixel_method=method,
             resolution=f"{img_w}x{img_h}",
-            height_profile=prof.height_label,
-            calibration_profile_id=prof.profile_id,
+            height_profile=prof.height_label if prof is not None else "—",
+            calibration_profile_id=prof.profile_id if prof is not None else "",
             tolerance_mm=tolerance,
             holes=meas_list,
             camera_settings=dict(self.controller.camera_config),
@@ -1018,7 +1140,8 @@ class LivePage(QWidget):
 
         if invalid_count:
             self.lbl_stats_summary.setToolTip(
-                f"{invalid_count} hole(s) were marked INVALID. No registration-size fallback was used."
+                f"{invalid_count} hole(s) were marked INVALID. "
+                "No registration-size fallback was used."
             )
 
     # ─────────────────────────────────────────────────────────────────

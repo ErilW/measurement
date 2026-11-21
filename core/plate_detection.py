@@ -8,39 +8,125 @@ import cv2
 import numpy as np
 
 
-def find_plate_roi(gray: np.ndarray):
-    """Return eroded plate-interior mask, outer contour and bounding box."""
-    h, w = gray.shape[:2]
-    total_area = float(h * w)
-    blur = cv2.GaussianBlur(gray, (9, 9), 0)
-    _, dark_binary = cv2.threshold(blur, 90, 255, cv2.THRESH_BINARY_INV)
-    contours, _ = cv2.findContours(
-        dark_binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-    )
-    if not contours:
-        return None, None, None
+def _plate_from_binary(dark_binary: np.ndarray, total_area: float,
+                        relaxed: bool = False):
+    """Pick the plate contour out of a dark-object binary image.
 
+    Uses RETR_CCOMP and only top-level components: on phone photos the
+    frame is mostly black surround, so the plate is a dark island inside
+    the bright backlight panel and never appears as an external contour
+    of the whole frame, while the panel boundary itself is a hole of
+    the surround component and must not be mistaken for the plate.
+    """
+    contours, hierarchy = cv2.findContours(
+        dark_binary, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE
+    )
+    if not contours or hierarchy is None:
+        return None
+    parents = hierarchy[0][:, 3]
+    lo_area = 0.01 * total_area if relaxed else 0.02 * total_area
+    hi_area = 0.97 * total_area if relaxed else 0.75 * total_area
+    lo_aspect, hi_aspect = (0.35, 2.80) if relaxed else (0.60, 1.60)
     candidates = []
-    for contour in contours:
+    for contour, parent in zip(contours, parents):
+        if parent != -1:
+            continue
         area = cv2.contourArea(contour)
-        if area < 0.02 * total_area or area > 0.75 * total_area:
+        if area < lo_area or area > hi_area:
             continue
         x, y, bw, bh = cv2.boundingRect(contour)
         if bh <= 0:
             continue
         aspect = float(bw) / float(bh)
-        if 0.60 <= aspect <= 1.60:
+        if lo_aspect <= aspect <= hi_aspect:
             candidates.append((abs(aspect - 1.0), area, contour, (x, y, bw, bh)))
     if not candidates:
+        return None
+    if relaxed:
+        # A phone photo can carry other squarish dark objects (rails,
+        # shadows); the plate is the largest plausible one.
+        candidates.sort(key=lambda item: -item[1])
+    else:
+        candidates.sort(key=lambda item: item[0])
+    return candidates[0][2], candidates[0][3]
+
+
+def find_plate_roi(gray: np.ndarray):
+    """Return eroded plate-interior mask, outer contour and bounding box.
+
+    First pass is the original fixed-threshold behaviour used on the
+    backlight rig. When that isolates nothing (e.g. a phone photo with a
+    warm translucent background), a second pass retries with an Otsu
+    threshold and relaxed shape bounds before giving up.
+    """
+    h, w = gray.shape[:2]
+    total_area = float(h * w)
+    blur = cv2.GaussianBlur(gray, (9, 9), 0)
+
+    found = None
+    _, dark_binary = cv2.threshold(blur, 90, 255, cv2.THRESH_BINARY_INV)
+    found = _plate_from_binary(dark_binary, total_area, relaxed=False)
+    if found is None:
+        _, otsu_binary = cv2.threshold(
+            blur, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
+        )
+        found = _plate_from_binary(otsu_binary, total_area, relaxed=True)
+    if found is None:
         return None, None, None
 
-    candidates.sort(key=lambda item: item[0])
-    plate_contour, bbox = candidates[0][2], candidates[0][3]
+    plate_contour, bbox = found
     mask = np.zeros((h, w), dtype=np.uint8)
     cv2.drawContours(mask, [plate_contour], -1, 255, -1)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
     inner_mask = cv2.erode(mask, kernel, iterations=2)
     return inner_mask, plate_contour, bbox
+
+
+def detect_holes_full_frame(image: np.ndarray, min_area: float = 30.0,
+                            max_area: float = 2000000.0) -> list:
+    """Detect bright hole blobs over the whole frame (no plate mask).
+
+    Fallback for frames where the plate silhouette cannot be isolated
+    but the backlit holes are still visible as bright disks on a darker
+    surround. Same multi-threshold contour logic as the plate-masked
+    detector, deduped by centre distance.
+    """
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    otsu_val, _ = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    contour_pool = []
+    for threshold in (int(otsu_val), 128, 150, 180):
+        _, binary = cv2.threshold(blur, threshold, 255, cv2.THRESH_BINARY)
+        contours, _ = cv2.findContours(
+            binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        )
+        for contour in contours:
+            area = cv2.contourArea(contour)
+            if not (min_area <= area <= max_area):
+                continue
+            perimeter = cv2.arcLength(contour, True)
+            if perimeter <= 0:
+                continue
+            circularity = 4.0 * np.pi * area / (perimeter * perimeter)
+            if circularity < 0.55:
+                continue
+            contour_pool.append(contour)
+    unique = []
+    for contour in contour_pool:
+        (cx, cy), radius = cv2.minEnclosingCircle(contour)
+        if not any(np.hypot(cx - item[0], cy - item[1]) < 8.0 for item in unique):
+            unique.append((cx, cy, radius, contour))
+    holes = []
+    for cx, cy, radius, contour in unique:
+        holes.append({
+            "center": [float(cx), float(cy)],
+            "size": float(radius * 2.0),
+            "radius": float(radius),
+            "area": float(cv2.contourArea(contour)),
+            "contour": contour,
+        })
+    holes.sort(key=lambda item: (round(item["center"][1] / 60.0), item["center"][0]))
+    return holes
 
 
 def detect_plate_and_holes(
@@ -50,6 +136,14 @@ def detect_plate_and_holes(
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
     plate_mask, plate_contour, bbox = find_plate_roi(gray)
     if plate_mask is None:
+        # Plate outline not isolable: still try to find the holes over
+        # the full frame so cropping/measurement can proceed. Callers
+        # that need the plate orientation must check plate_contour.
+        fallback_holes = detect_holes_full_frame(image, min_area, max_area)
+        if fallback_holes:
+            return {"plate_mask": None, "plate_contour": None,
+                    "plate_bbox": None, "holes": fallback_holes,
+                    "error": None, "fallback": "full_frame"}
         return {"plate_mask": None, "plate_contour": None, "plate_bbox": None,
                 "holes": [], "error": "Could not isolate the dark plate silhouette."}
 
@@ -544,8 +638,17 @@ def detect_holes_rectified(
         )
         for contour in contours:
             area = cv2.contourArea(contour)
-            if min_area <= area <= max_area:
-                contour_pool.append(contour)
+            if not (min_area <= area <= max_area):
+                continue
+            perimeter = cv2.arcLength(contour, True)
+            if perimeter <= 0:
+                continue
+            # Holes are round (circles or rounded slots); scratches and
+            # surface speckles on the plate are not.
+            circularity = 4.0 * np.pi * area / (perimeter * perimeter)
+            if circularity < 0.50:
+                continue
+            contour_pool.append(contour)
     unique = []
     for contour in contour_pool:
         (cx, cy), radius = cv2.minEnclosingCircle(contour)

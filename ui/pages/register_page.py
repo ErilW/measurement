@@ -11,7 +11,10 @@ from datetime import datetime
 
 import cv2
 import numpy as np
-from core.plate_detection import find_plate_roi, detect_plate_and_holes
+from core.plate_detection import (
+    find_plate_roi, detect_plate_and_holes, rectify_plate,
+    detect_holes_rectified, _ordered_plate_quad,
+)
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
@@ -30,6 +33,11 @@ class RegisterPage(QWidget):
         self.plate_contour = None
         self.candidates = []
         self.selected_index = -1
+        # Canonical (rectified) registration state
+        self.source_reference = None
+        self.is_canonical = False
+        self.canonical_size = None
+        self.source_orientation_deg = None
 
         root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -209,6 +217,10 @@ class RegisterPage(QWidget):
         self.plate_contour = None
         self.candidates = []
         self.selected_index = -1
+        self.source_reference = None
+        self.is_canonical = False
+        self.canonical_size = None
+        self.source_orientation_deg = None
         self.table.setRowCount(0)
         self.camera.set_frame(self.reference)
         h, w = self.reference.shape[:2]
@@ -228,6 +240,10 @@ class RegisterPage(QWidget):
         self.plate_contour = None
         self.candidates = []
         self.selected_index = -1
+        self.source_reference = None
+        self.is_canonical = False
+        self.canonical_size = None
+        self.source_orientation_deg = None
         self.table.setRowCount(0)
         self.camera.set_frame(image)
         h, w = image.shape[:2]
@@ -240,6 +256,12 @@ class RegisterPage(QWidget):
         if self.reference is None:
             QMessageBox.warning(self, "No Image", "Capture or load an image first.")
             return
+        # Re-detect always starts from the untouched source photo.
+        if self.source_reference is not None:
+            self.reference = self.source_reference
+            self.is_canonical = False
+            self.canonical_size = None
+            self.source_orientation_deg = None
 
         min_area = float(self.spin_min_area.value())
         max_area = float(self.spin_max_area.value())
@@ -247,17 +269,51 @@ class RegisterPage(QWidget):
 
         if restrict_to_plate:
             result = detect_plate_and_holes(self.reference, min_area, max_area)
-            self.plate_contour = result["plate_contour"]
-            if result["plate_mask"] is None:
+            if result["plate_contour"] is not None:
+                # Canonical flow: read the plate orientation from its
+                # top edge, rotate the plate to 0 degrees (rectify),
+                # and register every hole in that straightened frame.
+                quad = _ordered_plate_quad(result["plate_contour"])
+                edge = quad[1] - quad[0]
+                angle = float(np.degrees(np.arctan2(edge[1], edge[0])))
+                rectified, _M, size = rectify_plate(
+                    self.reference, result["plate_contour"]
+                )
+                if rectified is None:
+                    self.info_lbl.setText("Rectification failed for the detected plate.")
+                    return
+                self.source_reference = self.reference
+                self.reference = rectified
+                self.is_canonical = True
+                self.canonical_size = size
+                self.source_orientation_deg = angle
+                self.plate_contour = None
+                detected_candidates = detect_holes_rectified(
+                    rectified, min_area, max_area
+                )
+                self._canonical_note = (
+                    f"Orientasi plat {angle:+.1f}°, diputar ke 0° "
+                    f"(frame kanonik {size[0]}x{size[1]}). "
+                )
+            elif result["holes"]:
+                # Plate outline not isolable, but holes were found over
+                # the full frame: register them as-is, without a
+                # canonical frame.
+                self.plate_contour = None
+                self.is_canonical = False
+                self._canonical_note = (
+                    "Plat tidak terisolasi; lubang dari deteksi full-frame. "
+                )
+                detected_candidates = result["holes"]
+            else:
                 self.info_lbl.setText(
-                    "Could not isolate the dark plate silhouette. "
+                    f"{result['error']} "
                     "Disable plate restriction only if full-frame detection is intended."
                 )
                 self.candidates = []
                 self._populate_table()
                 self._update_overlay()
                 return
-            detected_candidates = result["holes"]
         else:
             # Preserve the existing unrestricted SimpleBlobDetector behavior.
             gray = cv2.cvtColor(self.reference, cv2.COLOR_BGR2GRAY)
@@ -307,12 +363,11 @@ class RegisterPage(QWidget):
         self._populate_table()
         self.selected_index = 0 if self.candidates else -1
         self._update_overlay()
-        if self.plate_contour is not None:
-            self.info_lbl.setText(
-                f"Isolated dark plate silhouette; detected {len(self.candidates)} holes on plate."
-            )
-        else:
-            self.info_lbl.setText(f"Detected {len(self.candidates)} holes.")
+        note = getattr(self, "_canonical_note", "")
+        self.info_lbl.setText(
+            f"{note}Detected {len(self.candidates)} holes. "
+            "Set each hole's nominal, then Save Registration."
+        )
 
     def _populate_table(self):
         self.table.blockSignals(True)
@@ -335,6 +390,13 @@ class RegisterPage(QWidget):
         if self.reference is None:
             return
         overlay = self.reference.copy()
+
+        # Canonical frame: the rectified plate fills the whole image.
+        if self.is_canonical:
+            hh, ww = overlay.shape[:2]
+            cv2.rectangle(overlay, (1, 1), (ww - 2, hh - 2), (255, 200, 0), 3)
+            cv2.putText(overlay, "[ Canonical Frame - 0 deg ]", (8, 28),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 200, 0), 2)
 
         # Draw plate boundary contour if detected (Cyan outline)
         if self.plate_contour is not None and self.chk_restrict_plate.isChecked():
@@ -470,7 +532,10 @@ class RegisterPage(QWidget):
             })
 
         plate_contour_pts = []
-        if self.plate_contour is not None:
+        if self.is_canonical and self.canonical_size is not None:
+            W, H = self.canonical_size
+            plate_contour_pts = [[0, 0], [W - 1, 0], [W - 1, H - 1], [0, H - 1]]
+        elif self.plate_contour is not None:
             pts = self.plate_contour.reshape(-1, 2).tolist()
             step = max(1, len(pts) // 200)
             plate_contour_pts = pts[::step]
@@ -481,6 +546,9 @@ class RegisterPage(QWidget):
             "plate_name": plate_name,
             "reference_image": "reference.png",
             "reference_resolution": [self.reference.shape[1], self.reference.shape[0]],
+            "canonical": bool(self.is_canonical),
+            "canonical_size": list(self.canonical_size) if self.canonical_size else None,
+            "source_orientation_deg": self.source_orientation_deg,
             "plate_boundary_polygon": plate_contour_pts,
             "detection_parameters": {
                 "restrict_to_plate": self.chk_restrict_plate.isChecked(),

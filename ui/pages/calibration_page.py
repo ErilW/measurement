@@ -11,7 +11,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
     QDoubleSpinBox, QSpinBox, QFrame, QMessageBox, QTabWidget,
-    QCheckBox, QTableWidget, QTableWidgetItem, QComboBox, QLineEdit
+    QCheckBox, QTableWidget, QTableWidgetItem, QComboBox, QLineEdit,
+    QFileDialog
 )
 from ui.widgets.camera_view import CameraView
 from camera_intrinsic_calibration import IntrinsicCalibration
@@ -107,6 +108,33 @@ class CalibrationPage(QWidget):
         prof_layout.addLayout(btn_prof_row)
 
         right.addWidget(prof_box)
+
+        # ── Simple multi-photo scale calibration ─────────────────
+        simple_box = QFrame()
+        simple_box.setStyleSheet("background:#FFFBEB;border:1px solid #F59E0B;border-radius:8px;padding:8px;")
+        simple_layout = QVBoxLayout(simple_box)
+        simple_layout.setSpacing(6)
+        lbl_simple = QLabel("KALIBRASI SIMPLE (MULTI FOTO)")
+        lbl_simple.setStyleSheet("font-weight:800;font-size:9.5pt;color:#92400E;")
+        simple_layout.addWidget(lbl_simple)
+        lbl_simple_desc = QLabel(
+            "Pilih beberapa foto papan ChArUco sekaligus. Skala mm/px "
+            "dihitung per foto dari jarak antar sudut papan, lalu "
+            "digabung dengan median. Hasilnya disimpan sebagai profil "
+            "dengan skala saja, langsung bisa dipakai pengukuran."
+        )
+        lbl_simple_desc.setWordWrap(True)
+        lbl_simple_desc.setStyleSheet("font-size:8.5pt;color:#78350F;")
+        simple_layout.addWidget(lbl_simple_desc)
+        self.btn_simple_calib = QPushButton("📁 Pilih Foto Papan (bisa banyak)…")
+        self.btn_simple_calib.setObjectName("primary")
+        self.btn_simple_calib.clicked.connect(self._run_simple_calibration)
+        simple_layout.addWidget(self.btn_simple_calib)
+        self.lbl_simple_status = QLabel("Belum ada kalibrasi simple.")
+        self.lbl_simple_status.setWordWrap(True)
+        self.lbl_simple_status.setStyleSheet("font-size:8.5pt;color:#334155;")
+        simple_layout.addWidget(self.lbl_simple_status)
+        right.addWidget(simple_box)
 
         # ChArUco Board Configuration
         board_group = QFrame()
@@ -339,6 +367,70 @@ class CalibrationPage(QWidget):
             f"Scale: {p.scale_mm_per_px:.4f} mm/px ({1.0/p.scale_mm_per_px:.1f} px/mm)" if p.scale_mm_per_px > 0 else
             f"Active: {p.height_label} @ {p.resolution_w}×{p.resolution_h} [{has_k}, {has_h}]"
         )
+
+    def _run_simple_calibration(self):
+        """Simple scale calibration pooled over multiple board photos."""
+        from core.simple_calibration import calibrate_simple
+
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Pilih Foto Papan ChArUco (bisa banyak)", "",
+            "Images (*.png *.jpg *.jpeg *.bmp *.tiff)",
+        )
+        if not paths:
+            return
+        images, names = [], []
+        for path in paths:
+            img = cv2.imread(path)
+            if img is not None:
+                images.append(img)
+                names.append(Path(path).name)
+        if not images:
+            QMessageBox.warning(self, "Kalibrasi Simple", "Tidak ada foto yang bisa dibaca.")
+            return
+
+        result = calibrate_simple(
+            images,
+            square_size_mm=float(self.spin_square.value()),
+            marker_size_mm=float(self.spin_marker.value()),
+            pattern_size=(int(self.spin_cols.value()), int(self.spin_rows.value())),
+        )
+        lines = []
+        for name, per in zip(names, result["per_photo"]):
+            if per is None:
+                lines.append(f"✗ {name}: papan tidak terdeteksi")
+            else:
+                lines.append(
+                    f"✓ {name}: {per['scale_mm_per_px']:.5f} mm/px "
+                    f"({per['n_corners']} sudut)"
+                )
+        if result["scale_mm_per_px"] is None:
+            self.lbl_simple_status.setText("\n".join(lines))
+            QMessageBox.warning(
+                self, "Kalibrasi Simple",
+                "Papan tidak terdeteksi di semua foto. Profil tidak dibuat.",
+            )
+            return
+
+        scale = float(result["scale_mm_per_px"])
+        h, w = images[0].shape[:2]
+        ht = self.edit_height.text().strip() or "25cm"
+        p = self.controller.calibration.find_profile(ht, w, h)
+        if p is None:
+            p = self.controller.calibration.new_profile(ht, w, h)
+        p.scale_mm_per_px = scale
+        p.notes = "Simple multi-photo: " + "; ".join(
+            f"{n}={per['scale_mm_per_px']:.5f}" if per else f"{n}=gagal"
+            for n, per in zip(names, result["per_photo"])
+        )
+        path = self.controller.calibration.save_profile(p)
+        self.controller.set_active_profile(p)
+        self.refresh_profiles_list()
+        self._load_profile_into_ui(p)
+        lines.append(
+            f"→ Skala gabungan (median {result['n_ok']} foto): {scale:.5f} mm/px "
+            f"({1.0 / scale:.2f} px/mm), disimpan ke profil '{p.height_label}' ({path.name})."
+        )
+        self.lbl_simple_status.setText("\n".join(lines))
 
     def _create_new_profile(self):
         if self.latest_frame is not None:
