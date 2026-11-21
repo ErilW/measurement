@@ -113,3 +113,16 @@ def run_engine_batch(model, images, work_dir, log=None):
             raise RuntimeError(f"Keluaran engine tidak terbaca: {p}")
         results[name] = img
     return results
+
+
+def prepare_model(model, work_dir, log=None):
+    """Trigger the one-time repo + weights download for a model.
+
+    Runs the engine once on a tiny dummy image so the official repo
+    and weights land in the cache under ``work_dir``; the output is
+    discarded. Raises RuntimeError on failure (e.g. a dead weights
+    host) so the caller can show the real reason.
+    """
+    dummy = {"_prepare.png": np.full((16, 16, 3), 128, dtype=np.uint8)}
+    run_engine_batch(model, dummy, work_dir, log=log)
+    return True

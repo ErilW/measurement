@@ -341,3 +341,24 @@ class SRInference:
                 f"— falling back to Bicubic."
             )
             return self._bicubic_upscale(image)
+
+    def prepare_model(self, model_name: str) -> bool:
+        """Make sure a model's weights are downloaded and cached.
+
+        Official engine models download their official repo + weights
+        on first use; this triggers that download up front (e.g. when
+        the user selects the model) instead of mid-inspection.
+        RAW/Bicubic need nothing. Raises RuntimeError on failure.
+        """
+        if model_name in ("RAW", "Bicubic"):
+            return True
+        if model_name in OFFICIAL_MODELS:
+            from core.sr_engine.runner import prepare_model as _prep
+
+            return _prep(model_name, self.engine_work_dir, log=self.log)
+        info = self.registry.get(model_name)
+        if info is None or not info.loaded:
+            raise RuntimeError(
+                f"Model '{model_name}' belum diunggah (file .pt tidak ada)."
+            )
+        return True

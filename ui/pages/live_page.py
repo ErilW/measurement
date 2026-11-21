@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Optional, Dict, List
 import cv2
 import numpy as np
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QThread, Signal, QTimer
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QFrame,
@@ -38,6 +38,25 @@ from core.mic import measure_hole_mic
 MEASURE_METHODS = ["MIC (ukuran fungsional)", "Fit LS (kontur)"]
 
 
+class _PrepareModelThread(QThread):
+    """Background download/prepare of one official SR model."""
+
+    done = Signal(str)
+    failed = Signal(str, str)
+
+    def __init__(self, sr_manager, model_name, parent=None):
+        super().__init__(parent)
+        self._sr = sr_manager
+        self._name = model_name
+
+    def run(self):
+        try:
+            self._sr.prepare_model(self._name)
+            self.done.emit(self._name)
+        except Exception as exc:  # surfaced verbatim to the user
+            self.failed.emit(self._name, str(exc))
+
+
 class LivePage(QWidget):
     """Page 1: Live Metrology Inspection & Combinatorial Grid Search Experiment."""
 
@@ -59,6 +78,8 @@ class LivePage(QWidget):
 
         self.chk_bins: Dict[str, QCheckBox] = {}
         self.chk_subpixs: Dict[str, QCheckBox] = {}
+        self._prepared_models = set()
+        self._prepare_thread = None
         self.chk_models: Dict[str, QCheckBox] = {}
 
         self._init_ui()
@@ -702,6 +723,41 @@ class LivePage(QWidget):
 
     def _on_model_changed(self):
         self._update_live_telemetry_bar()
+        self._maybe_prepare_model()
+
+    def _maybe_prepare_model(self):
+        """Selecting an official SR model downloads its repo + weights
+        once (engine cache) in a background thread, so the first
+        Inspect does not stall on the download. Failures are shown
+        with the engine's own reason (e.g. a dead weights host)."""
+        from core.sr_inference import OFFICIAL_MODELS
+        name = self.combo_model.currentText()
+        if name not in OFFICIAL_MODELS or name in self._prepared_models:
+            return
+        if self._prepare_thread is not None and self._prepare_thread.isRunning():
+            return
+        self.lbl_stats_summary.setText(
+            f"Menyiapkan model {name}: mengunduh repo + bobot resmi "
+            f"(sekali saja, sesudah ini dari cache)..."
+        )
+        thread = _PrepareModelThread(self.controller.sr, name, self)
+        thread.done.connect(self._on_prepare_done)
+        thread.failed.connect(self._on_prepare_failed)
+        self._prepare_thread = thread
+        thread.start()
+
+    def _on_prepare_done(self, name):
+        self._prepared_models.add(name)
+        self.lbl_stats_summary.setText(f"Model {name} siap dipakai (bobot sudah di cache).")
+
+    def _on_prepare_failed(self, name, err):
+        self.lbl_stats_summary.setText(f"Model {name} GAGAL disiapkan. Lihat dialog.")
+        QMessageBox.warning(
+            self, "Model Tidak Bisa Disiapkan",
+            f"Model {name} gagal diunduh/disiapkan:\n\n{err[-1500:]}\n\n"
+            "Model ini tidak akan jalan sampai penyebabnya beres. "
+            "Pilih RAW/Bicubic atau model lain untuk tetap mengukur.",
+        )
 
     def _update_live_telemetry_bar(self):
         if self.current_registration:
@@ -875,7 +931,39 @@ class LivePage(QWidget):
             if reply != QMessageBox.Yes:
                 return
 
-        # ── Per hole: crop -> SR -> edge method -> measure ──────────
+        # ── Batch SR: one engine run for ALL crops ─────────────────
+        # (Previously apply_sr ran per crop: for official models that
+        # meant one engine subprocess per hole.)
+        crop_boxes = {}
+        crops_in = {}
+        for entry in assignments:
+            if entry["live_index"] is None:
+                continue
+            blob = detection["holes"][entry["live_index"]]
+            bcx, bcy = map(float, blob["center"])
+            brad = max(5.0, float(blob["radius"]))
+            margin = brad * 1.6 + 10.0
+            bx1 = max(0, int(np.floor(bcx - margin)))
+            by1 = max(0, int(np.floor(bcy - margin)))
+            bx2 = min(img_w, int(np.ceil(bcx + margin)))
+            by2 = min(img_h, int(np.ceil(bcy + margin)))
+            crop0 = frame[by1:by2, bx1:bx2]
+            if crop0.size and crop0.shape[0] >= 10 and crop0.shape[1] >= 10:
+                crop_boxes[entry["hole_id"]] = (bx1, by1, crop0)
+                crops_in[entry["hole_id"]] = crop0
+        sr_crops = {}
+        if crops_in:
+            try:
+                sr_crops = self.controller.sr.apply_sr_batch(crops_in, model_name)
+            except Exception as exc:
+                QMessageBox.critical(
+                    self, "SR Gagal",
+                    f"Model {model_name} gagal jalan:\n\n{str(exc)[-1500:]}\n\n"
+                    "Pengukuran dibatalkan, TIDAK diganti RAW diam diam.",
+                )
+                return
+
+        # ── Per hole: SR crop -> edge method -> measure ─────────────
         meas_list = []
         deltas = []
         invalid_count = 0
@@ -901,16 +989,12 @@ class LivePage(QWidget):
                 size_px = 0.0
                 raw_radius = 10.0
 
-            if blob is not None:
-                margin = raw_radius * 1.6 + 10.0
-                x1 = max(0, int(np.floor(raw_cx - margin)))
-                y1 = max(0, int(np.floor(raw_cy - margin)))
-                x2 = min(img_w, int(np.ceil(raw_cx + margin)))
-                y2 = min(img_h, int(np.ceil(raw_cy + margin)))
-                crop = frame[y1:y2, x1:x2]
-                if crop.size and crop.shape[0] >= 10 and crop.shape[1] >= 10:
+            if blob is not None and hid in sr_crops:
+                x1, y1, crop = crop_boxes[hid]
+                sr_crop = sr_crops[hid]
+                if True:
                     try:
-                        sr_crop = self.controller.sr.apply_sr(crop, model_name)
+                        pass  # sr_crop computed in the batch step above
                         factor = sr_crop.shape[1] / float(crop.shape[1])
                         if method.startswith("MIC"):
                             res_mic = measure_hole_mic(sr_crop)
