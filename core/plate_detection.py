@@ -713,3 +713,53 @@ def canonical_size_for_quad(
     W = min(max(W, 50), 4096)
     Hh = min(max(Hh, 50), 4096)
     return W, Hh
+
+
+def transfer_ids_to_live(
+    registration: dict, canonical_result: dict, M: np.ndarray, live_holes: list
+) -> Optional[dict]:
+    """Transfer canonical-frame ID assignments onto live-frame blobs.
+
+    The rectified frame is a SUPPORTING stage only: it decides the
+    plate's orientation and which ID belongs to which physical hole.
+    Measurement must run on the original live image (its aspect ratio
+    untouched by any warp), so the canonical assignments are projected
+    back through the inverse warp and matched one-to-one onto the
+    holes detected in the live image.
+
+    ``canonical_result`` is the dict returned by assign_ids_canonical;
+    ``M`` is the live px -> canonical px warp from rectify_plate.
+    Returns the same result shape with ``live_index`` referring to
+    ``live_holes`` and ``projected_center`` in live coordinates.
+    """
+    proj = [e["projected_center"] for e in canonical_result["assignments"]]
+    if not proj or M is None:
+        return None
+    M_inv = np.linalg.inv(np.asarray(M, dtype=np.float64))
+    pts = np.asarray(proj, dtype=np.float64).reshape(-1, 1, 2)
+    live_pts = cv2.perspectiveTransform(pts, M_inv).reshape(-1, 2)
+    if not np.isfinite(live_pts).all():
+        return None
+    expected = _expected_sizes(registration, live_holes)
+    matched = _global_match(
+        [(float(x), float(y)) for x, y in live_pts], live_holes, expected
+    )
+    assignments = []
+    for i, entry in enumerate(canonical_result["assignments"]):
+        moved = dict(entry)
+        moved["live_index"] = matched.get(i)
+        moved["projected_center"] = (
+            float(live_pts[i][0]), float(live_pts[i][1])
+        )
+        assignments.append(moved)
+    return {
+        "assignments": assignments,
+        "mode": "canonical",
+        "rotation_deg": canonical_result["rotation_deg"],
+        "ambiguous": canonical_result["ambiguous"],
+        "message": (
+            canonical_result["message"]
+            + f" ID dipindahkan ke citra asli: {len(matched)}/"
+            f"{len(assignments)} terpasang untuk pengukuran."
+        ),
+    }

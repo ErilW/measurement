@@ -8,27 +8,27 @@
                          tengah, capture gampang.
     S2 Deteksi + ID    : deteksi plat + lubang. Bila registrasi yang
                          dipilih bersifat kanonik, citra live di-warp
-                         (rectified) ke frame register lebih dulu:
-                         orientasi lurus mengikuti gambar register,
-                         posisi plat bagaimanapun hasilnya kotak, lalu
-                         ID dipasang di frame kanonik. Registrasi lama
-                         (polygon / tanpa polygon) tetap didukung lewat
-                         assign_registered_ids. Tanpa registrasi, ID =
-                         urutan baca + peringatan tidak aman orientasi.
-                         Tombol Registrasi Plat dari Citra Ini membuat
-                         registrasi kanonik: plat di-rectified, gambar
-                         rectified disimpan, semua lubang didaftarkan
-                         di koordinat kanonik dengan nominal yang diset
-                         saat itu juga.
+                         (rectified) ke frame register HANYA sebagai
+                         tahap pendukung: orientasi plat ditentukan dan
+                         ID diputuskan di frame kotak itu, lalu ID
+                         dipindahkan kembali ke blob pada citra asli.
+                         Pengukuran TIDAK memakai hasil warp/crop
+                         kotak; ratio citra deteksi asli tidak diubah.
+                         Registrasi lama (polygon / tanpa polygon)
+                         tetap didukung lewat assign_registered_ids.
+                         Tanpa registrasi, ID = urutan baca + peringatan
+                         tidak aman orientasi. Tombol Registrasi Plat
+                         dari Citra Ini membuat registrasi kanonik: plat
+                         di-rectified, gambar rectified disimpan, semua
+                         lubang didaftarkan di koordinat kanonik dengan
+                         nominal yang diset saat itu juga.
     S3 Kondisi Citra   : RAW / Bicubic / model SR (core.sr_inference),
-                         diterapkan pada citra basis (hasil rectified
-                         bila mode kanonik, citra kerja bila tidak).
+                         diterapkan pada citra kerja asli.
     S4 Pengukuran      : MIC (ukuran fungsional, core.mic) atau fit
-                         lingkaran LS subpiksel (object_measurement).
+                         lingkaran LS subpiksel (object_measurement),
+                         pada citra asli (bukan hasil rectified).
                          Keduanya selalu dihitung; yang dipilih yang
-                         disimpan. Pemetaan mm memakai homografi aktif
-                         yang dikomposisikan dengan warp kanonik:
-                         H_total = H @ W^-1 @ diag(1/s, 1/s, 1).
+                         disimpan.
     S5 Hasil & Simpan  : susun MeasurementRun, simpan via core.storage.
 """
 
@@ -68,6 +68,7 @@ from core.plate_detection import (
     detect_holes_rectified,
     detect_plate_and_holes,
     rectify_plate,
+    transfer_ids_to_live,
 )
 from core.storage import HoleMeasurement, MeasurementRun
 from object_measurement import ObjectMeasurement
@@ -233,8 +234,13 @@ class Tahap2Pengukuran(QWidget):
         return None, None
 
     def _base_image(self):
-        """Citra basis pengukuran: rectified bila mode kanonik aktif."""
-        return self.aligned if self.aligned is not None else self.work
+        """Citra basis S3/S4: selalu citra kerja asli.
+
+        Hasil rectified kanonik hanya tahap pendukung orientasi/ID di
+        S2; tidak pernah jadi basis pengukuran, agar ratio citra
+        deteksi asli tidak rusak oleh warp/crop kotak.
+        """
+        return self.work
 
     # ── S1 ───────────────────────────────────────────────────────────
     def _toggle_live(self, on: bool) -> None:
@@ -331,8 +337,12 @@ class Tahap2Pengukuran(QWidget):
         labels = {}
         status = ""
 
+        canonical_done = False
         if registration is not None and registration.get("canonical_size"):
-            # Mode kanonik: warp live ke frame register, ID di sana.
+            # Mode kanonik (TAHAP PENDUKUNG): warp live ke frame
+            # register untuk memutuskan orientasi + ID, lalu ID
+            # dipindahkan ke blob citra asli. Pengukuran tetap pada
+            # citra asli, bukan hasil warp kotak ini.
             W, H = (int(v) for v in registration["canonical_size"])
             rectified, M, _size = rectify_plate(
                 self.work, self.plate_contour, out_size=(W, H)
@@ -341,27 +351,29 @@ class Tahap2Pengukuran(QWidget):
                 detect_holes_rectified(rectified)
                 if rectified is not None else []
             )
+            transferred = None
             if rectified is not None and holes_c:
-                self.aligned = rectified
-                self.warp_M = M
-                self.holes = holes_c
-                res = assign_ids_canonical(registration, holes_c, W, H)
-                self.assignments = res["assignments"]
+                res_c = assign_ids_canonical(registration, holes_c, W, H)
+                transferred = transfer_ids_to_live(
+                    registration, res_c, M, detection["holes"]
+                )
+            if transferred is not None:
+                canonical_done = True
+                self.holes = detection["holes"]
+                self.assignments = transferred["assignments"]
                 labels = {
                     e["live_index"]: e["hole_id"]
                     for e in self.assignments if e["live_index"] is not None
                 }
-                status = res["message"]
-                if res["ambiguous"]:
+                status = transferred["message"]
+                if transferred["ambiguous"]:
                     status += " | AMBIGU: rotasi tidak unik, periksa manual!"
-                overlay_base = rectified
                 self.edt_plate.setText(
                     registration.get("plate_name", self.edt_plate.text())
                 )
             else:
-                status = "Rectified gagal, jatuh ke mode lama. "
-                registration = None  # lanjut ke mode lama di bawah
-        if self.aligned is None and registration is not None:
+                status = "Rectified pendukung gagal, jatuh ke mode lama. "
+        if not canonical_done and registration is not None:
             # Mode lama: polygon 4-rotasi / pola titik pada citra kerja.
             self.holes = detection["holes"]
             res = assign_registered_ids(registration, detection)
@@ -595,9 +607,8 @@ class Tahap2Pengukuran(QWidget):
         self.processed = self.ctx.sr.apply_sr(base, self.model_name)
         self.scale = self.processed.shape[1] / base.shape[1]
         h, w = self.processed.shape[:2]
-        mode = "kanonik" if self.aligned is not None else "citra kerja"
         self.lbl_s3.setText(
-            f"{self.model_name} pada {mode}: keluaran {w}x{h} "
+            f"{self.model_name} pada citra kerja asli: keluaran {w}x{h} "
             f"(skala x{self.scale:.0f})"
         )
         self.view.set_frame(self.processed)
@@ -639,15 +650,9 @@ class Tahap2Pengukuran(QWidget):
         H = manager.get_H(profile)
         H_inv = np.linalg.inv(H)  # hitung dari H, jangan percaya H_inv tersimpan
         s = self.scale
-        if self.warp_M is not None:
-            # processed px -> kanonik px -> live px -> mm
-            W_inv = np.linalg.inv(self.warp_M)
-            H_total = H @ W_inv @ np.diag([1.0 / s, 1.0 / s, 1.0])
-            H_total_inv = np.diag([s, s, 1.0]) @ self.warp_M @ H_inv
-        else:
-            W_inv = None
-            H_total = H @ np.diag([1.0 / s, 1.0 / s, 1.0])
-            H_total_inv = np.diag([s, s, 1.0]) @ H_inv
+        # Pengukuran pada citra asli: processed px -> live px -> mm.
+        H_total = H @ np.diag([1.0 / s, 1.0 / s, 1.0])
+        H_total_inv = np.diag([s, s, 1.0]) @ H_inv
         measurer = ObjectMeasurement(H_total, H_total_inv)
 
         def to_mm(center_proc, radius_proc):
@@ -662,24 +667,14 @@ class Tahap2Pengukuran(QWidget):
             my = my / my[2]
             return float(np.hypot(*(mx[:2] - mc[:2])) + np.hypot(*(my[:2] - mc[:2])))
 
-        def to_live(base_x, base_y):
-            """Koordinat citra basis -> koordinat frame live (untuk tampil/simpan)."""
-            if W_inv is None:
-                return float(base_x), float(base_y)
-            pt = cv2.perspectiveTransform(
-                np.array([[[base_x, base_y]]], dtype=np.float64), W_inv
-            )[0][0]
-            return float(pt[0]), float(pt[1])
-
         targets = self._targets()
         self.results = []
         self.table.setRowCount(len(targets))
         ok = 0
         for row, (hole_id, blob, nominal_preset) in enumerate(targets):
-            ccx, ccy = blob["center"]          # koordinat citra basis
+            cx, cy = blob["center"]            # koordinat citra asli
             cr = blob["radius"]
-            cx, cy = to_live(ccx, ccy)         # koordinat frame live
-            cxp, cyp, rp = ccx * s, ccy * s, cr * s
+            cxp, cyp, rp = cx * s, cy * s, cr * s
 
             # MIC pada citra terproses
             half = 2.2 * rp
