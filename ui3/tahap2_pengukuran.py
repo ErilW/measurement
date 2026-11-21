@@ -22,6 +22,7 @@ ke mm tetap benar (diameter dinormalkan ke piksel native).
 """
 
 import json
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -37,6 +38,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QInputDialog,
     QMessageBox,
     QPushButton,
     QTableWidget,
@@ -61,6 +63,7 @@ class Tahap2Pengukuran(QWidget):
         self.work = None         # citra kerja (sesudah undistort bila perlu)
         self.image_source = ""
         self.holes = []          # blob live hasil deteksi (koordinat citra kerja)
+        self.plate_contour = None
         self.assignments = None  # hasil assign_registered_ids, atau None
         self.registration = None
         self.processed = None    # citra sesudah S3
@@ -82,11 +85,17 @@ class Tahap2Pengukuran(QWidget):
         self.btn_grab.clicked.connect(self._grab_frame)
         self.btn_load = QPushButton("Muat Citra dari File...")
         self.btn_load.clicked.connect(self._load_file)
+        self.btn_zoom1 = QPushButton("Zoom 1 (Center)")
+        self.btn_zoom1.setToolTip(
+            "Zoom 1 = citra pas di tengah pratinjau, biar capture gampang"
+        )
+        self.btn_zoom1.clicked.connect(lambda: self.view.reset_zoom())
         self.chk_live = QCheckBox("Preview live")
         self.chk_live.toggled.connect(self._toggle_live)
         self.lbl_s1 = QLabel("belum ada citra")
         l1.addWidget(self.btn_grab)
         l1.addWidget(self.btn_load)
+        l1.addWidget(self.btn_zoom1)
         l1.addWidget(self.chk_live)
         l1.addWidget(self.lbl_s1, 1)
         root.addWidget(g1)
@@ -105,9 +114,17 @@ class Tahap2Pengukuran(QWidget):
                     self.cmb_reg.addItem(sub.name, str(reg_json))
         self.btn_detect = QPushButton("Deteksi + Pasang ID")
         self.btn_detect.clicked.connect(self._detect)
+        self.btn_register = QPushButton("Registrasi Plat dari Citra Ini")
+        self.btn_register.setToolTip(
+            "Simpan plat ini sebagai registrasi baru. Orientasi plat "
+            "diperiksa sendiri: pola lubang diuji pada 4 rotasi, hasilnya "
+            "dicatat di registration.json."
+        )
+        self.btn_register.clicked.connect(self._register_clicked)
         self.lbl_s2 = QLabel("-")
         l2.addWidget(self.cmb_reg)
         l2.addWidget(self.btn_detect)
+        l2.addWidget(self.btn_register)
         l2.addWidget(self.lbl_s2, 1)
         root.addWidget(g2)
 
@@ -220,6 +237,7 @@ class Tahap2Pengukuran(QWidget):
             else:
                 note = " | PERINGATAN: profil undistorted tapi K/D tidak ada"
         self.holes = []
+        self.plate_contour = None
         self.assignments = None
         self.registration = None
         self.processed = None
@@ -265,6 +283,7 @@ class Tahap2Pengukuran(QWidget):
             self.lbl_s2.setText(f"gagal: {detection['error']}")
             return
         self.holes = detection["holes"]
+        self.plate_contour = detection.get("plate_contour")
         overlay = self.work.copy()
         labels = {}
         reg_path = self.cmb_reg.currentData()
@@ -305,6 +324,164 @@ class Tahap2Pengukuran(QWidget):
             )
         self.view.set_frame(overlay)
         self.lbl_s2.setText(status)
+
+    # ── S2b Registrasi plat baru (orientasi diperiksa sendiri) ───────
+    def _register_clicked(self) -> None:
+        if self.work is None or not self.holes or self.plate_contour is None:
+            QMessageBox.information(
+                self, "Registrasi",
+                "Lakukan S1 lalu Deteksi dulu, plat harus terdeteksi.",
+            )
+            return
+        name, ok = QInputDialog.getText(
+            self, "Registrasi Plat", "Nama plat:", text="Plat Baru"
+        )
+        if not ok or not name.strip():
+            return
+        self._save_registration(name.strip())
+
+    @staticmethod
+    def _rotate_centers(centers, w: int, h: int, k: int):
+        """Putar titik-titik mengikuti cv2.rotate ROTATE_90_CLOCKWISE k kali."""
+        pts = [(float(x), float(y)) for x, y in centers]
+        for _ in range(k % 4):
+            pts = [(h - 1 - y, x) for x, y in pts]
+            w, h = h, w
+        return pts
+
+    def _check_orientation(self, registration) -> dict:
+        """Buktikan orientasi plat ini bisa diketahui dari polanya.
+
+        Citra kerja diputar 0/90/180/270 derajat, dideteksi ulang, lalu
+        ID dipasang memakai registrasi yang baru dibuat. Orientasi
+        dinyatakan ketahuan hanya bila di keempat rotasi semua ID
+        kembali ke lubang fisik yang sama dan tidak ambigu.
+        """
+        base_centers = [tuple(h["center"]) for h in registration["holes"]]
+        h0, w0 = self.work.shape[:2]
+        per_rotation = {}
+        all_ok = True
+        for k in range(4):
+            rotated = self.work
+            for _ in range(k):
+                rotated = cv2.rotate(rotated, cv2.ROTATE_90_CLOCKWISE)
+            truth = self._rotate_centers(base_centers, w0, h0, k)
+            det = detect_plate_and_holes(rotated)
+            if det.get("error") or len(det["holes"]) != len(base_centers):
+                per_rotation[str(k * 90)] = {
+                    "detected": len(det.get("holes") or []),
+                    "ids_correct": 0,
+                    "ambiguous": True,
+                }
+                all_ok = False
+                continue
+            res = assign_registered_ids(registration, det)
+            correct = 0
+            for i, entry in enumerate(res["assignments"]):
+                if entry["live_index"] is None:
+                    continue
+                blob = det["holes"][entry["live_index"]]
+                tx, ty = truth[i]
+                if float(np.hypot(blob["center"][0] - tx,
+                                  blob["center"][1] - ty)) < 8.0:
+                    correct += 1
+            ok_rot = correct == len(base_centers) and not res["ambiguous"]
+            all_ok = all_ok and ok_rot
+            per_rotation[str(k * 90)] = {
+                "detected": len(det["holes"]),
+                "ids_correct": correct,
+                "ambiguous": bool(res["ambiguous"]),
+            }
+        return {
+            "canonical_frame": "reference_image",
+            "method": "polygon 4-rotasi / pola titik (assign_registered_ids)",
+            "checked_rotations_deg": [0, 90, 180, 270],
+            "per_rotation": per_rotation,
+            "orientation_known": bool(all_ok),
+            "note": (
+                "orientation_known=true berarti pola lubang plat ini "
+                "asimetris cukup: ID terbukti kembali ke lubang fisik "
+                "yang sama pada keempat rotasi saat registrasi dibuat."
+                if all_ok else
+                "ADA rotasi yang ID-nya tidak terbukti kembali / ambigu: "
+                "pola lubang plat ini terlalu simetris, orientasi tidak "
+                "bisa dijamin dari pola saja."
+            ),
+        }
+
+    def _save_registration(self, plate_name: str) -> dict:
+        plate_id = "PLATE_" + uuid.uuid4().hex[:8].upper()
+        holes_payload = []
+        for i, hole in enumerate(self.holes):
+            contour_pts = []
+            if hole.get("contour") is not None:
+                pts = np.asarray(hole["contour"]).reshape(-1, 2)
+                step = max(1, len(pts) // 150)
+                contour_pts = pts[::step].tolist()
+            holes_payload.append({
+                "hole_id": f"H{i + 1:02d}",
+                "name": f"H{i + 1:02d}",
+                # nominal_mm sengaja TIDAK ditulis: belum diketahui
+                # sampai diisi dari drawing; app lama memakai default
+                # .get("nominal_mm", 10.0) sehingga kunci yang hilang
+                # aman, nilai null tidak.
+                "center": [float(hole["center"][0]), float(hole["center"][1])],
+                "size": float(hole.get("size") or 2.0 * hole["radius"]),
+                "radius": float(hole["radius"]),
+                "area": float(hole.get("area", 0.0)),
+                "circularity": float(hole.get("circularity", 0.0)),
+                "contour_polygon": contour_pts,
+            })
+        plate_pts = []
+        if self.plate_contour is not None:
+            pts = np.asarray(self.plate_contour).reshape(-1, 2)
+            step = max(1, len(pts) // 200)
+            plate_pts = pts[::step].tolist()
+        registration = {
+            "schema_version": 4,
+            "registration_id": plate_id,
+            "plate_name": plate_name,
+            "reference_image": "reference.png",
+            "reference_resolution": [
+                int(self.work.shape[1]), int(self.work.shape[0])
+            ],
+            "coordinate_system": "reference_image",
+            "plate_boundary_polygon": plate_pts,
+            "detection_parameters": {
+                "restrict_to_plate": True,
+                "min_area": 30.0,
+                "max_area": 2000000.0,
+                "plate_threshold": 90,
+                "hole_thresholds": [90, 128, 150],
+                "deduplication_distance_px": 8.0,
+            },
+            "holes": holes_payload,
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        registration["orientation"] = self._check_orientation(registration)
+
+        folder = self.ctx.data_dir / "registrations" / plate_id
+        folder.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(folder / "reference.png"), self.work)
+        (folder / "registration.json").write_text(
+            json.dumps(registration, indent=2), encoding="utf-8"
+        )
+        # Daftarkan ke combo dan langsung pakai
+        self.cmb_reg.addItem(plate_name, str(folder / "registration.json"))
+        self.cmb_reg.setCurrentIndex(self.cmb_reg.count() - 1)
+        self._detect()
+        ori = registration["orientation"]
+        verdict = (
+            "orientasi TERBUKTI ketahuan di 4 rotasi"
+            if ori["orientation_known"] else
+            "PERINGATAN: orientasi TIDAK terbukti di semua rotasi, "
+            "lihat blok orientation di registration.json"
+        )
+        self.lbl_s2.setText(
+            f"Registrasi tersimpan: {plate_id} ({plate_name}), "
+            f"{len(holes_payload)} lubang, {verdict}."
+        )
+        return registration
 
     # ── S3 ───────────────────────────────────────────────────────────
     def _apply_condition(self) -> None:
