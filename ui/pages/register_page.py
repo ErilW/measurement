@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QLineEdit, QTableWidget, QTableWidgetItem, QMessageBox,
     QFileDialog, QFrame, QHeaderView, QSpinBox, QDoubleSpinBox, QComboBox, QCheckBox
 )
+from core.image_io import load_image
 from ui.widgets.camera_view import CameraView
 
 
@@ -228,11 +229,11 @@ class RegisterPage(QWidget):
 
     def load(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Load Reference Image", "", "Images (*.png *.jpg *.jpeg *.bmp *.tiff)"
+            self, "Load Reference Image", "", "Images (*.png *.jpg *.jpeg *.bmp *.tiff *.dng *.cr2 *.nef *.arw)"
         )
         if not path:
             return
-        image = cv2.imread(path)
+        image = load_image(path)
         if image is None:
             QMessageBox.warning(self, "Image Error", "Cannot read image file.")
             return

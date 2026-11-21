@@ -1,6 +1,7 @@
 PySide6>=6.7
 opencv-contrib-python>=4.9
 numpy>=1.26
+rawpy  # decode file RAW kamera (.dng/.cr2/.nef/.arw) untuk tree gambar
 # Engine SR resmi (core/sr_engine, kode identik kernel Kaggle):
 # inference berjalan sebagai subprocess Python dengan paket ini.
 torch

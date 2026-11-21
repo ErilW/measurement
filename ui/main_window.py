@@ -18,6 +18,7 @@ from ui.pages.register_page import RegisterPage
 from ui.pages.calibration_page import CalibrationPage
 from ui.pages.camera_page import CameraPage
 from ui.widgets.image_tree_panel import ImageTreePanel
+from core.image_io import load_image
 
 
 class MainWindow(QMainWindow):
@@ -186,7 +187,7 @@ class MainWindow(QMainWindow):
             self.controller.start_camera()
 
     def _dispatch_tree_image(self, path):
-        image = cv2.imread(path)
+        image = load_image(path)
         page = self.stack.currentWidget()
         if image is None:
             self.image_panel.set_status(f"Gagal membaca: {path}")
