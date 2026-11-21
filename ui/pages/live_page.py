@@ -730,11 +730,15 @@ class LivePage(QWidget):
     # Single Run Inspection
     # ─────────────────────────────────────────────────────────────────
     def _resolve_scale(self):
-        """Return (scale_mm_per_px, profile) for the selected profile.
+        """Return (scale_mm_per_px, profile, note) for the selected profile.
 
         Prefers the profile's stored simple scale; falls back to a
         local scale derived from its planar homography H at the frame
-        centre. Returns (None, profile) when neither exists.
+        centre. When the measured image's resolution differs from the
+        profile's, the scale is adjusted by the resolution ratio (the
+        same full frame read out at a different size, e.g. a 3072x4096
+        DNG against a profile made at 6144x8192); the adjustment is
+        reported in the note, never applied silently.
         """
         prof = self._selected_calibration_profile()
         if prof is None and self.current_registration:
@@ -742,29 +746,41 @@ class LivePage(QWidget):
             if bound_id:
                 prof = self.controller.calibration.load_profile(bound_id)
         if prof is None:
-            return None, None
+            return None, None, ""
+        scale = None
         if getattr(prof, "scale_mm_per_px", 0.0):
-            return float(prof.scale_mm_per_px), prof
-        H = self.controller.calibration.get_H(prof)
-        if H is not None:
-            H = np.asarray(H, dtype=np.float64).reshape(3, 3)
-            if self.latest_frame is not None:
-                fh, fw = self.latest_frame.shape[:2]
-            else:
-                fw, fh = prof.resolution_w, prof.resolution_h
-            centre = np.array([fw / 2.0, fh / 2.0])
-            probe = np.array(
-                [[centre], [centre + (10.0, 0.0)], [centre + (0.0, 10.0)]],
-                dtype=np.float32,
-            )
-            mm = cv2.perspectiveTransform(probe, H.astype(np.float32)).reshape(-1, 2)
-            scale = 0.5 * (
-                float(np.linalg.norm(mm[1] - mm[0])) / 10.0
-                + float(np.linalg.norm(mm[2] - mm[0])) / 10.0
-            )
-            if scale > 0:
-                return scale, prof
-        return None, prof
+            scale = float(prof.scale_mm_per_px)
+        else:
+            H = self.controller.calibration.get_H(prof)
+            if H is not None:
+                H = np.asarray(H, dtype=np.float64).reshape(3, 3)
+                if self.latest_frame is not None:
+                    fh, fw = self.latest_frame.shape[:2]
+                else:
+                    fw, fh = prof.resolution_w, prof.resolution_h
+                centre = np.array([fw / 2.0, fh / 2.0])
+                probe = np.array(
+                    [[centre], [centre + (10.0, 0.0)], [centre + (0.0, 10.0)]],
+                    dtype=np.float32,
+                )
+                mm = cv2.perspectiveTransform(probe, H.astype(np.float32)).reshape(-1, 2)
+                scale = 0.5 * (
+                    float(np.linalg.norm(mm[1] - mm[0])) / 10.0
+                    + float(np.linalg.norm(mm[2] - mm[0])) / 10.0
+                )
+                if scale <= 0:
+                    scale = None
+        if scale is None:
+            return None, prof, ""
+        note = ""
+        if self.latest_frame is not None and prof.resolution_w:
+            fh, fw = self.latest_frame.shape[:2]
+            if (fw, fh) != (prof.resolution_w, prof.resolution_h):
+                ratio = prof.resolution_w / float(fw)
+                scale = scale * ratio
+                note = (f"Skala profil {prof.resolution_w}x{prof.resolution_h} "
+                        f"disesuaikan ke resolusi gambar {fw}x{fh} (x{ratio:.3f})")
+        return scale, prof, note
 
     def inspect_current_frame(self):
         """Measurement flow: detect plate, match its orientation with
@@ -789,7 +805,7 @@ class LivePage(QWidget):
         method = self.combo_method.currentText()
         tolerance = self.spin_tolerance.value()
 
-        scale, prof = self._resolve_scale()
+        scale, prof, scale_note = self._resolve_scale()
         if scale is None:
             QMessageBox.critical(
                 self, "Calibration Missing",
@@ -1004,7 +1020,7 @@ class LivePage(QWidget):
             sd = float(np.std(deltas, ddof=1)) if len(deltas) > 1 else 0.0
             max_ae = float(np.max(np.abs(deltas)))
             self.lbl_stats_summary.setText(
-                f"{match_note} | Valid: {len(deltas)}/{len(meas_list)} | "
+                f"{match_note}{' | ' + scale_note if scale_note else ''} | Valid: {len(deltas)}/{len(meas_list)} | "
                 f"Bias: {bias:+.4f} mm | MAE: {mae:.4f} mm | "
                 f"SD: {sd:.4f} mm | MaxAE: {max_ae:.4f} mm"
             )
