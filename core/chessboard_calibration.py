@@ -58,9 +58,23 @@ def find_chessboard(image, pattern):
     if image is None:
         return None, tuple(pattern)
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    # Detect on a downscaled copy: the SB detector on a 50 MP phone
+    # photo blocks for minutes at full size. Corners are mapped back
+    # to full-resolution coordinates afterwards.
+    max_dim = 2000
+    h, w = gray.shape[:2]
+    factor = max_dim / float(max(h, w))
+    if factor < 1.0:
+        small = cv2.resize(
+            gray, (round(w * factor), round(h * factor)),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        small = gray
+        factor = 1.0
     candidates = []
     for pat in (tuple(pattern), (pattern[1], pattern[0])):
-        corners = _detect_one(gray, pat)
+        corners = _detect_one(small, pat)
         if corners is None:
             continue
         cols, rows = pat
@@ -81,7 +95,7 @@ def find_chessboard(image, pattern):
     rmse, corners, pat = candidates[0]
     if rmse > 2.0:
         return None, tuple(pattern)
-    return corners, pat
+    return corners / factor, pat
 
 
 def scale_from_corners(corners, pattern_used, square_mm):
