@@ -3,22 +3,33 @@
     S1 Akuisisi        : ambil frame kamera atau muat citra dari file.
                          Bila profil aktif berdomain "undistorted" dan
                          K/D tersedia, citra di-undistort dulu (sama
-                         seperti halaman live lama).
-    S2 Deteksi + ID    : deteksi plat + lubang, lalu ID dipasang dari
-                         registrasi secara anti-rotasi
-                         (core.plate_detection.assign_registered_ids).
-                         Tanpa registrasi, ID = urutan baca dan diberi
-                         label peringatan (tidak aman orientasi).
-    S3 Kondisi Citra   : RAW / Bicubic / model SR (core.sr_inference).
+                         seperti halaman live lama). Tombol Zoom 1
+                         (Center): zoom 1.0 + pan 0, citra pas di
+                         tengah, capture gampang.
+    S2 Deteksi + ID    : deteksi plat + lubang. Bila registrasi yang
+                         dipilih bersifat kanonik, citra live di-warp
+                         (rectified) ke frame register lebih dulu:
+                         orientasi lurus mengikuti gambar register,
+                         posisi plat bagaimanapun hasilnya kotak, lalu
+                         ID dipasang di frame kanonik. Registrasi lama
+                         (polygon / tanpa polygon) tetap didukung lewat
+                         assign_registered_ids. Tanpa registrasi, ID =
+                         urutan baca + peringatan tidak aman orientasi.
+                         Tombol Registrasi Plat dari Citra Ini membuat
+                         registrasi kanonik: plat di-rectified, gambar
+                         rectified disimpan, semua lubang didaftarkan
+                         di koordinat kanonik dengan nominal yang diset
+                         saat itu juga.
+    S3 Kondisi Citra   : RAW / Bicubic / model SR (core.sr_inference),
+                         diterapkan pada citra basis (hasil rectified
+                         bila mode kanonik, citra kerja bila tidak).
     S4 Pengukuran      : MIC (ukuran fungsional, core.mic) atau fit
                          lingkaran LS subpiksel (object_measurement).
                          Keduanya selalu dihitung; yang dipilih yang
-                         disimpan.
+                         disimpan. Pemetaan mm memakai homografi aktif
+                         yang dikomposisikan dengan warp kanonik:
+                         H_total = H @ W^-1 @ diag(1/s, 1/s, 1).
     S5 Hasil & Simpan  : susun MeasurementRun, simpan via core.storage.
-
-Catatan skala SR: bila citra di-upscale x4 di S3, homografi diskalakan
-menjadi H_eff = H @ diag(1/s, 1/s, 1) supaya pemetaan piksel hasil SR
-ke mm tetap benar (diameter dinormalkan ke piksel native).
 """
 
 import json
@@ -32,13 +43,14 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QInputDialog,
     QMessageBox,
     QPushButton,
     QTableWidget,
@@ -48,7 +60,15 @@ from PySide6.QtWidgets import (
 )
 
 from core.mic import measure_hole_mic
-from core.plate_detection import assign_registered_ids, detect_plate_and_holes
+from core.plate_detection import (
+    assign_ids_canonical,
+    assign_registered_ids,
+    canonical_pattern_check,
+    canonical_size_for_quad,
+    detect_holes_rectified,
+    detect_plate_and_holes,
+    rectify_plate,
+)
 from core.storage import HoleMeasurement, MeasurementRun
 from object_measurement import ObjectMeasurement
 from ui.widgets.camera_view import CameraView
@@ -62,9 +82,11 @@ class Tahap2Pengukuran(QWidget):
         self.image = None        # citra asli (native), BGR
         self.work = None         # citra kerja (sesudah undistort bila perlu)
         self.image_source = ""
-        self.holes = []          # blob live hasil deteksi (koordinat citra kerja)
+        self.holes = []          # blob pada citra basis (kanonik bila mode kanonik)
         self.plate_contour = None
-        self.assignments = None  # hasil assign_registered_ids, atau None
+        self.aligned = None      # citra live sesudah rectified ke frame register
+        self.warp_M = None       # matriks live px -> kanonik px
+        self.assignments = None  # hasil assign ID, atau None
         self.registration = None
         self.processed = None    # citra sesudah S3
         self.scale = 1.0
@@ -100,7 +122,7 @@ class Tahap2Pengukuran(QWidget):
         l1.addWidget(self.lbl_s1, 1)
         root.addWidget(g1)
 
-        # ── S2 Deteksi + ID ──────────────────────────────────────────
+        # ── S2 Deteksi + ID + Registrasi ─────────────────────────────
         g2 = QGroupBox("S2 - Deteksi Plat + Lubang + Pasang ID")
         l2 = QHBoxLayout(g2)
         l2.addWidget(QLabel("Registrasi:"))
@@ -116,9 +138,9 @@ class Tahap2Pengukuran(QWidget):
         self.btn_detect.clicked.connect(self._detect)
         self.btn_register = QPushButton("Registrasi Plat dari Citra Ini")
         self.btn_register.setToolTip(
-            "Simpan plat ini sebagai registrasi baru. Orientasi plat "
-            "diperiksa sendiri: pola lubang diuji pada 4 rotasi, hasilnya "
-            "dicatat di registration.json."
+            "Buat registrasi kanonik: plat di-rectified jadi kotak lurus, "
+            "gambar rectified disimpan, semua lubang didaftarkan dengan "
+            "nominal yang diset sekarang."
         )
         self.btn_register.clicked.connect(self._register_clicked)
         self.lbl_s2 = QLabel("-")
@@ -210,6 +232,10 @@ class Tahap2Pengukuran(QWidget):
                 pass
         return None, None
 
+    def _base_image(self):
+        """Citra basis pengukuran: rectified bila mode kanonik aktif."""
+        return self.aligned if self.aligned is not None else self.work
+
     # ── S1 ───────────────────────────────────────────────────────────
     def _toggle_live(self, on: bool) -> None:
         if on:
@@ -238,6 +264,8 @@ class Tahap2Pengukuran(QWidget):
                 note = " | PERINGATAN: profil undistorted tapi K/D tidak ada"
         self.holes = []
         self.plate_contour = None
+        self.aligned = None
+        self.warp_M = None
         self.assignments = None
         self.registration = None
         self.processed = None
@@ -274,20 +302,8 @@ class Tahap2Pengukuran(QWidget):
         self._set_image(image, path)
 
     # ── S2 ───────────────────────────────────────────────────────────
-    def _detect(self) -> None:
-        if self.work is None:
-            QMessageBox.information(self, "Deteksi", "Lakukan S1 dulu.")
-            return
-        detection = detect_plate_and_holes(self.work)
-        if detection.get("error"):
-            self.lbl_s2.setText(f"gagal: {detection['error']}")
-            return
-        self.holes = detection["holes"]
-        self.plate_contour = detection.get("plate_contour")
-        overlay = self.work.copy()
-        labels = {}
+    def _load_selected_registration(self):
         reg_path = self.cmb_reg.currentData()
-        self.assignments = None
         self.registration = None
         if reg_path:
             try:
@@ -296,27 +312,84 @@ class Tahap2Pengukuran(QWidget):
                 )
             except ValueError:
                 self.registration = None
-        if self.registration is not None:
-            res = assign_registered_ids(self.registration, detection)
+        return self.registration
+
+    def _detect(self) -> None:
+        if self.work is None:
+            QMessageBox.information(self, "Deteksi", "Lakukan S1 dulu.")
+            return
+        detection = detect_plate_and_holes(self.work)
+        if detection.get("error"):
+            self.lbl_s2.setText(f"gagal: {detection['error']}")
+            return
+        self.plate_contour = detection.get("plate_contour")
+        registration = self._load_selected_registration()
+        self.aligned = None
+        self.warp_M = None
+        self.assignments = None
+        overlay_base = self.work
+        labels = {}
+        status = ""
+
+        if registration is not None and registration.get("canonical_size"):
+            # Mode kanonik: warp live ke frame register, ID di sana.
+            W, H = (int(v) for v in registration["canonical_size"])
+            rectified, M, _size = rectify_plate(
+                self.work, self.plate_contour, out_size=(W, H)
+            )
+            holes_c = (
+                detect_holes_rectified(rectified)
+                if rectified is not None else []
+            )
+            if rectified is not None and holes_c:
+                self.aligned = rectified
+                self.warp_M = M
+                self.holes = holes_c
+                res = assign_ids_canonical(registration, holes_c, W, H)
+                self.assignments = res["assignments"]
+                labels = {
+                    e["live_index"]: e["hole_id"]
+                    for e in self.assignments if e["live_index"] is not None
+                }
+                status = res["message"]
+                if res["ambiguous"]:
+                    status += " | AMBIGU: rotasi tidak unik, periksa manual!"
+                overlay_base = rectified
+                self.edt_plate.setText(
+                    registration.get("plate_name", self.edt_plate.text())
+                )
+            else:
+                status = "Rectified gagal, jatuh ke mode lama. "
+                registration = None  # lanjut ke mode lama di bawah
+        if self.aligned is None and registration is not None:
+            # Mode lama: polygon 4-rotasi / pola titik pada citra kerja.
+            self.holes = detection["holes"]
+            res = assign_registered_ids(registration, detection)
             self.assignments = res["assignments"]
-            for entry in self.assignments:
-                if entry["live_index"] is not None:
-                    labels[entry["live_index"]] = entry["hole_id"]
-            status = res["message"]
+            labels = {
+                e["live_index"]: e["hole_id"]
+                for e in self.assignments if e["live_index"] is not None
+            }
+            status += res["message"]
             if res["ambiguous"]:
                 status += " | AMBIGU: orientasi/ID tidak unik, periksa manual!"
             self.edt_plate.setText(
-                self.registration.get("plate_name", self.edt_plate.text())
+                registration.get("plate_name", self.edt_plate.text())
             )
-        else:
+        if self.assignments is None:
+            self.holes = detection["holes"]
             status = (
                 f"{len(self.holes)} lubang, ID urutan baca "
                 "(TIDAK aman orientasi: putar plat = ID ikut berputar)"
             )
+
+        overlay = overlay_base.copy()
         for i, hole in enumerate(self.holes):
             cx, cy = int(hole["center"][0]), int(hole["center"][1])
             r = int(hole["radius"])
-            label = labels.get(i, f"L{i + 1}" if self.assignments is None else "?")
+            label = labels.get(
+                i, f"L{i + 1}" if self.assignments is None else "?"
+            )
             cv2.circle(overlay, (cx, cy), r, (0, 255, 0), 3)
             cv2.putText(
                 overlay, label, (cx + r + 4, cy),
@@ -325,128 +398,147 @@ class Tahap2Pengukuran(QWidget):
         self.view.set_frame(overlay)
         self.lbl_s2.setText(status)
 
-    # ── S2b Registrasi plat baru (orientasi diperiksa sendiri) ───────
+    # ── S2b Registrasi kanonik baru ──────────────────────────────────
+    def _prepare_canonical(self):
+        """Deteksi plat pada citra kerja lalu rectified. None bila gagal.
+
+        Ukuran frame kanonik dihitung dari H profil aktif lewat
+        canonical_size_for_quad (ukuran fisik plat dalam mm), BUKAN
+        dari panjang tepi foto: tepi jauh lebih pendek di foto karena
+        perspektif, dan ukuran dari tepi foto membuat lingkaran jadi
+        elips ~10% di frame kanonik.
+        """
+        detection = detect_plate_and_holes(self.work)
+        if detection.get("error") or detection.get("plate_contour") is None:
+            return None
+        profile = self.ctx.controller.get_active_profile()
+        manager = self.ctx.calibration_manager
+        if profile is None or manager.get_H(profile) is None:
+            return None
+        size = canonical_size_for_quad(
+            detection["plate_contour"], manager.get_H(profile)
+        )
+        if size is None:
+            return None
+        rectified, _M, size = rectify_plate(
+            self.work, detection["plate_contour"], out_size=size
+        )
+        if rectified is None:
+            return None
+        holes_c = detect_holes_rectified(rectified)
+        if not holes_c:
+            return None
+        return {"rectified": rectified, "holes": holes_c, "size": size}
+
     def _register_clicked(self) -> None:
-        if self.work is None or not self.holes or self.plate_contour is None:
+        if self.work is None:
             QMessageBox.information(
-                self, "Registrasi",
-                "Lakukan S1 lalu Deteksi dulu, plat harus terdeteksi.",
+                self, "Registrasi", "Lakukan S1 dulu (ambil/muat citra plat)."
             )
             return
-        name, ok = QInputDialog.getText(
-            self, "Registrasi Plat", "Nama plat:", text="Plat Baru"
-        )
-        if not ok or not name.strip():
+        pending = self._prepare_canonical()
+        if pending is None:
+            QMessageBox.warning(
+                self, "Registrasi",
+                "Registrasi kanonik butuh: plat terdeteksi di citra ini "
+                "DAN profil kalibrasi aktif berisi H (ukuran frame "
+                "kanonik dihitung dari H agar lingkaran tidak jadi "
+                "elips). Aktifkan profil di Tahap 1 dulu.",
+            )
             return
-        self._save_registration(name.strip())
+        holes_c = pending["holes"]
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Registrasi Plat Baru (Kanonik)")
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel(
+            "Plat sudah di-rectified jadi kotak lurus. Isi nama plat dan "
+            "nominal tiap lubang (kosongkan bila belum tahu)."
+        ))
+        name_row = QHBoxLayout()
+        name_row.addWidget(QLabel("Nama plat:"))
+        edt_name = QLineEdit("Plat Baru")
+        name_row.addWidget(edt_name, 1)
+        lay.addLayout(name_row)
+        table = QTableWidget(len(holes_c), 3)
+        table.setHorizontalHeaderLabels(
+            ["ID", "Radius (px kanonik)", "Nominal (mm)"]
+        )
+        for i, hole in enumerate(holes_c):
+            id_item = QTableWidgetItem(f"H{i + 1:02d}")
+            id_item.setFlags(id_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            table.setItem(i, 0, id_item)
+            r_item = QTableWidgetItem(f"{hole['radius']:.1f}")
+            r_item.setFlags(r_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            table.setItem(i, 1, r_item)
+            table.setItem(i, 2, QTableWidgetItem(""))
+        lay.addWidget(table)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        lay.addWidget(buttons)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        nominals = []
+        for i in range(len(holes_c)):
+            item = table.item(i, 2)
+            try:
+                value = float(item.text()) if item and item.text().strip() else None
+            except ValueError:
+                value = None
+            nominals.append(value if value and value > 0 else None)
+        name = edt_name.text().strip() or "Plat Baru"
+        self._save_registration(name, nominals, pending)
 
-    @staticmethod
-    def _rotate_centers(centers, w: int, h: int, k: int):
-        """Putar titik-titik mengikuti cv2.rotate ROTATE_90_CLOCKWISE k kali."""
-        pts = [(float(x), float(y)) for x, y in centers]
-        for _ in range(k % 4):
-            pts = [(h - 1 - y, x) for x, y in pts]
-            w, h = h, w
-        return pts
-
-    def _check_orientation(self, registration) -> dict:
-        """Buktikan orientasi plat ini bisa diketahui dari polanya.
-
-        Citra kerja diputar 0/90/180/270 derajat, dideteksi ulang, lalu
-        ID dipasang memakai registrasi yang baru dibuat. Orientasi
-        dinyatakan ketahuan hanya bila di keempat rotasi semua ID
-        kembali ke lubang fisik yang sama dan tidak ambigu.
-        """
-        base_centers = [tuple(h["center"]) for h in registration["holes"]]
-        h0, w0 = self.work.shape[:2]
-        per_rotation = {}
-        all_ok = True
-        for k in range(4):
-            rotated = self.work
-            for _ in range(k):
-                rotated = cv2.rotate(rotated, cv2.ROTATE_90_CLOCKWISE)
-            truth = self._rotate_centers(base_centers, w0, h0, k)
-            det = detect_plate_and_holes(rotated)
-            if det.get("error") or len(det["holes"]) != len(base_centers):
-                per_rotation[str(k * 90)] = {
-                    "detected": len(det.get("holes") or []),
-                    "ids_correct": 0,
-                    "ambiguous": True,
-                }
-                all_ok = False
-                continue
-            res = assign_registered_ids(registration, det)
-            correct = 0
-            for i, entry in enumerate(res["assignments"]):
-                if entry["live_index"] is None:
-                    continue
-                blob = det["holes"][entry["live_index"]]
-                tx, ty = truth[i]
-                if float(np.hypot(blob["center"][0] - tx,
-                                  blob["center"][1] - ty)) < 8.0:
-                    correct += 1
-            ok_rot = correct == len(base_centers) and not res["ambiguous"]
-            all_ok = all_ok and ok_rot
-            per_rotation[str(k * 90)] = {
-                "detected": len(det["holes"]),
-                "ids_correct": correct,
-                "ambiguous": bool(res["ambiguous"]),
-            }
-        return {
-            "canonical_frame": "reference_image",
-            "method": "polygon 4-rotasi / pola titik (assign_registered_ids)",
-            "checked_rotations_deg": [0, 90, 180, 270],
-            "per_rotation": per_rotation,
-            "orientation_known": bool(all_ok),
-            "note": (
-                "orientation_known=true berarti pola lubang plat ini "
-                "asimetris cukup: ID terbukti kembali ke lubang fisik "
-                "yang sama pada keempat rotasi saat registrasi dibuat."
-                if all_ok else
-                "ADA rotasi yang ID-nya tidak terbukti kembali / ambigu: "
-                "pola lubang plat ini terlalu simetris, orientasi tidak "
-                "bisa dijamin dari pola saja."
-            ),
-        }
-
-    def _save_registration(self, plate_name: str) -> dict:
+    def _save_registration(self, plate_name: str, nominals=None, pending=None):
+        if pending is None:
+            pending = self._prepare_canonical()
+            if pending is None:
+                return None
+        rectified = pending["rectified"]
+        holes_c = pending["holes"]
+        W, H = pending["size"]
         plate_id = "PLATE_" + uuid.uuid4().hex[:8].upper()
+
         holes_payload = []
-        for i, hole in enumerate(self.holes):
+        for i, hole in enumerate(holes_c):
             contour_pts = []
             if hole.get("contour") is not None:
                 pts = np.asarray(hole["contour"]).reshape(-1, 2)
                 step = max(1, len(pts) // 150)
                 contour_pts = pts[::step].tolist()
-            holes_payload.append({
+            entry = {
                 "hole_id": f"H{i + 1:02d}",
                 "name": f"H{i + 1:02d}",
-                # nominal_mm sengaja TIDAK ditulis: belum diketahui
-                # sampai diisi dari drawing; app lama memakai default
-                # .get("nominal_mm", 10.0) sehingga kunci yang hilang
-                # aman, nilai null tidak.
                 "center": [float(hole["center"][0]), float(hole["center"][1])],
                 "size": float(hole.get("size") or 2.0 * hole["radius"]),
                 "radius": float(hole["radius"]),
                 "area": float(hole.get("area", 0.0)),
-                "circularity": float(hole.get("circularity", 0.0)),
                 "contour_polygon": contour_pts,
-            })
-        plate_pts = []
-        if self.plate_contour is not None:
-            pts = np.asarray(self.plate_contour).reshape(-1, 2)
-            step = max(1, len(pts) // 200)
-            plate_pts = pts[::step].tolist()
+            }
+            if nominals is not None and i < len(nominals) \
+                    and nominals[i] is not None:
+                entry["nominal_mm"] = float(nominals[i])
+            holes_payload.append(entry)
+
+        centers = [tuple(h["center"]) for h in holes_payload]
+        sizes = [h["size"] for h in holes_payload]
+        ambiguous_rots = canonical_pattern_check(centers, sizes, W, H)
         registration = {
             "schema_version": 4,
             "registration_id": plate_id,
             "plate_name": plate_name,
             "reference_image": "reference.png",
-            "reference_resolution": [
-                int(self.work.shape[1]), int(self.work.shape[0])
+            "reference_resolution": [W, H],
+            "coordinate_system": "canonical_rectified",
+            "canonical": True,
+            "canonical_size": [W, H],
+            "plate_boundary_polygon": [
+                [0.0, 0.0], [float(W), 0.0],
+                [float(W), float(H)], [0.0, float(H)],
             ],
-            "coordinate_system": "reference_image",
-            "plate_boundary_polygon": plate_pts,
             "detection_parameters": {
                 "restrict_to_plate": True,
                 "min_area": 30.0,
@@ -456,44 +548,57 @@ class Tahap2Pengukuran(QWidget):
                 "deduplication_distance_px": 8.0,
             },
             "holes": holes_payload,
+            "orientation": {
+                "method": "canonical_rectified",
+                "canonical_size": [W, H],
+                "ambiguous_rotations_deg": ambiguous_rots,
+                "orientation_known": not ambiguous_rots,
+                "note": (
+                    "Orientasi plat = frame kanonik rectified ini. Saat "
+                    "pengukuran, citra live di-warp ke frame yang sama "
+                    "lalu rotasi fisik plat dipulihkan dari pola pusat "
+                    "lubang. orientation_known=false berarti pola lubang "
+                    "simetris pada rotasi " + str(ambiguous_rots) +
+                    " sehingga rotasi itu tidak bisa dibedakan dari pola."
+                ),
+            },
             "created_at": datetime.now().isoformat(timespec="seconds"),
         }
-        registration["orientation"] = self._check_orientation(registration)
-
         folder = self.ctx.data_dir / "registrations" / plate_id
         folder.mkdir(parents=True, exist_ok=True)
-        cv2.imwrite(str(folder / "reference.png"), self.work)
+        cv2.imwrite(str(folder / "reference.png"), rectified)
         (folder / "registration.json").write_text(
             json.dumps(registration, indent=2), encoding="utf-8"
         )
-        # Daftarkan ke combo dan langsung pakai
         self.cmb_reg.addItem(plate_name, str(folder / "registration.json"))
         self.cmb_reg.setCurrentIndex(self.cmb_reg.count() - 1)
         self._detect()
-        ori = registration["orientation"]
         verdict = (
-            "orientasi TERBUKTI ketahuan di 4 rotasi"
-            if ori["orientation_known"] else
-            "PERINGATAN: orientasi TIDAK terbukti di semua rotasi, "
-            "lihat blok orientation di registration.json"
+            "orientasi unik, ketahuan dari pola"
+            if not ambiguous_rots else
+            f"PERINGATAN: pola simetris pada rotasi {ambiguous_rots}, "
+            "orientasi tidak bisa dibedakan dari pola saja"
         )
         self.lbl_s2.setText(
-            f"Registrasi tersimpan: {plate_id} ({plate_name}), "
-            f"{len(holes_payload)} lubang, {verdict}."
+            f"Registrasi kanonik tersimpan: {plate_id} ({plate_name}), "
+            f"{len(holes_payload)} lubang, frame {W}x{H}, {verdict}."
         )
         return registration
 
     # ── S3 ───────────────────────────────────────────────────────────
     def _apply_condition(self) -> None:
-        if self.work is None:
+        base = self._base_image()
+        if base is None:
             QMessageBox.information(self, "Kondisi Citra", "Lakukan S1 dulu.")
             return
         self.model_name = self.cmb_model.currentText()
-        self.processed = self.ctx.sr.apply_sr(self.work, self.model_name)
-        self.scale = self.processed.shape[1] / self.work.shape[1]
+        self.processed = self.ctx.sr.apply_sr(base, self.model_name)
+        self.scale = self.processed.shape[1] / base.shape[1]
         h, w = self.processed.shape[:2]
+        mode = "kanonik" if self.aligned is not None else "citra kerja"
         self.lbl_s3.setText(
-            f"{self.model_name}: keluaran {w}x{h} (skala x{self.scale:.0f})"
+            f"{self.model_name} pada {mode}: keluaran {w}x{h} "
+            f"(skala x{self.scale:.0f})"
         )
         self.view.set_frame(self.processed)
 
@@ -519,7 +624,7 @@ class Tahap2Pengukuran(QWidget):
             QMessageBox.information(self, "Pengukuran", "Lakukan S1 dan S2 dulu.")
             return
         if self.processed is None:
-            self.processed = self.work
+            self.processed = self._base_image()
             self.scale = 1.0
             self.model_name = "RAW"
         profile = self.ctx.controller.get_active_profile()
@@ -534,30 +639,47 @@ class Tahap2Pengukuran(QWidget):
         H = manager.get_H(profile)
         H_inv = np.linalg.inv(H)  # hitung dari H, jangan percaya H_inv tersimpan
         s = self.scale
-        H_eff = H @ np.diag([1.0 / s, 1.0 / s, 1.0])
-        H_eff_inv = np.diag([s, s, 1.0]) @ H_inv
-        measurer = ObjectMeasurement(H_eff, H_eff_inv)
+        if self.warp_M is not None:
+            # processed px -> kanonik px -> live px -> mm
+            W_inv = np.linalg.inv(self.warp_M)
+            H_total = H @ W_inv @ np.diag([1.0 / s, 1.0 / s, 1.0])
+            H_total_inv = np.diag([s, s, 1.0]) @ self.warp_M @ H_inv
+        else:
+            W_inv = None
+            H_total = H @ np.diag([1.0 / s, 1.0 / s, 1.0])
+            H_total_inv = np.diag([s, s, 1.0]) @ H_inv
+        measurer = ObjectMeasurement(H_total, H_total_inv)
 
         def to_mm(center_proc, radius_proc):
             c = np.array([center_proc[0], center_proc[1], 1.0])
             px = np.array([center_proc[0] + radius_proc, center_proc[1], 1.0])
             py = np.array([center_proc[0], center_proc[1] + radius_proc, 1.0])
-            mc = H_eff @ c
-            mx = H_eff @ px
-            my = H_eff @ py
+            mc = H_total @ c
+            mx = H_total @ px
+            my = H_total @ py
             mc = mc / mc[2]
             mx = mx / mx[2]
             my = my / my[2]
             return float(np.hypot(*(mx[:2] - mc[:2])) + np.hypot(*(my[:2] - mc[:2])))
+
+        def to_live(base_x, base_y):
+            """Koordinat citra basis -> koordinat frame live (untuk tampil/simpan)."""
+            if W_inv is None:
+                return float(base_x), float(base_y)
+            pt = cv2.perspectiveTransform(
+                np.array([[[base_x, base_y]]], dtype=np.float64), W_inv
+            )[0][0]
+            return float(pt[0]), float(pt[1])
 
         targets = self._targets()
         self.results = []
         self.table.setRowCount(len(targets))
         ok = 0
         for row, (hole_id, blob, nominal_preset) in enumerate(targets):
-            cx, cy = blob["center"]
-            r = blob["radius"]
-            cxp, cyp, rp = cx * s, cy * s, r * s
+            ccx, ccy = blob["center"]          # koordinat citra basis
+            cr = blob["radius"]
+            cx, cy = to_live(ccx, ccy)         # koordinat frame live
+            cxp, cyp, rp = ccx * s, ccy * s, cr * s
 
             # MIC pada citra terproses
             half = 2.2 * rp
@@ -594,9 +716,9 @@ class Tahap2Pengukuran(QWidget):
                 chosen_mm, other_mm = fit_mm, mic_mm
                 chosen_px = None
                 if fit_mm is not None:
-                    # diameter px native dari skala lokal H di pusat lubang
-                    pa = H @ np.array([cx, cy, 1.0])
-                    pb = H @ np.array([cx + 10.0, cy, 1.0])
+                    # diameter px basis dari skala lokal H_total di pusat
+                    pa = H_total @ np.array([cxp, cyp, 1.0])
+                    pb = H_total @ np.array([cxp + 10.0, cyp, 1.0])
                     pa = pa / pa[2]
                     pb = pb / pb[2]
                     local = float(np.hypot(*(pb[:2] - pa[:2])) / 10.0)

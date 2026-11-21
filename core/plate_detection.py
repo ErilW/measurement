@@ -467,3 +467,249 @@ def assign_registered_ids(registration: dict, detection: dict) -> dict:
         "ambiguous": True,
         "message": "Pemasangan ID gagal: pola lubang tidak cocok dengan registrasi.",
     }
+
+
+# ----------------------------------------------------------------------
+# Canonical rectified registration (design: registration IS the truth)
+#
+# Registration stores the plate RECTIFIED: the plate quad is warped to
+# a square-on canonical image, holes are registered in canonical
+# coordinates with their nominals, and the reference image is that
+# rectified image. At measurement time the live plate is warped into
+# the same canonical frame, so orientation is aligned by construction;
+# the only remaining question is the plate's physical rotation, which
+# is recovered by matching the canonical centre pattern under the four
+# frame rotations (cheap and reliable once perspective is removed).
+# ----------------------------------------------------------------------
+
+
+def rectify_plate(
+    image: np.ndarray,
+    plate_contour: np.ndarray,
+    out_size: Optional[Tuple[int, int]] = None,
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[Tuple[int, int]]]:
+    """Warp the plate quad to a square-on canonical image.
+
+    Args:
+        image: Full frame containing the plate.
+        plate_contour: Outer plate contour (from detect_plate_and_holes).
+        out_size: ``(W, H)`` of the canonical image. When ``None`` it is
+            derived from the quad's edge lengths (approx. 1:1 px scale).
+
+    Returns:
+        ``(warped, M, (W, H))`` where ``M`` maps live px -> canonical
+        px, or ``(None, None, None)`` on failure.
+    """
+    if plate_contour is None or image is None:
+        return None, None, None
+    quad = _ordered_plate_quad(plate_contour)  # TL, TR, BR, BL
+    if out_size is None:
+        top = float(np.linalg.norm(quad[1] - quad[0]))
+        bottom = float(np.linalg.norm(quad[2] - quad[3]))
+        left = float(np.linalg.norm(quad[3] - quad[0]))
+        right = float(np.linalg.norm(quad[2] - quad[1]))
+        W = int(round(max(top, bottom)))
+        H = int(round(max(left, right)))
+        W = min(max(W, 50), 4096)
+        H = min(max(H, 50), 4096)
+    else:
+        W, H = int(out_size[0]), int(out_size[1])
+    dst = np.array(
+        [[0, 0], [W - 1, 0], [W - 1, H - 1], [0, H - 1]], dtype=np.float32
+    )
+    M = cv2.getPerspectiveTransform(quad, dst)
+    if not np.isfinite(M).all():
+        return None, None, None
+    warped = cv2.warpPerspective(image, M, (W, H), flags=cv2.INTER_LINEAR)
+    return warped, M, (W, H)
+
+
+def detect_holes_rectified(
+    image: np.ndarray, min_area: float = 30.0, max_area: float = 2000000.0
+) -> list:
+    """Detect holes in a rectified plate image (plate fills the frame).
+
+    Same multi-threshold contour logic as detect_plate_and_holes, but
+    the plate mask is the whole frame: find_plate_roi would reject a
+    plate that fills ~100% of the image.
+    """
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    threshold_value = max(90, int(np.median(gray) + 40))
+    contour_pool = []
+    for threshold in (threshold_value, 128, 150):
+        _, binary = cv2.threshold(blur, threshold, 255, cv2.THRESH_BINARY)
+        contours, _ = cv2.findContours(
+            binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        )
+        for contour in contours:
+            area = cv2.contourArea(contour)
+            if min_area <= area <= max_area:
+                contour_pool.append(contour)
+    unique = []
+    for contour in contour_pool:
+        (cx, cy), radius = cv2.minEnclosingCircle(contour)
+        if not any(np.hypot(cx - item[0], cy - item[1]) < 8.0 for item in unique):
+            unique.append((cx, cy, radius, contour))
+    holes = []
+    for cx, cy, radius, contour in unique:
+        holes.append({
+            "center": [float(cx), float(cy)],
+            "size": float(radius * 2.0),
+            "radius": float(radius),
+            "area": float(cv2.contourArea(contour)),
+            "contour": contour,
+        })
+    holes.sort(key=lambda item: (round(item["center"][1] / 60.0), item["center"][0]))
+    return holes
+
+
+def rotate_centers_canonical(
+    centers: List[Tuple[float, float]], W: int, H: int, k: int
+) -> List[Tuple[float, float]]:
+    """Where canonical centres appear when the plate is rotated k*90 deg.
+
+    Computed in normalised (u, v) coordinates so it is exact for any
+    frame aspect: k=1 (90 CW): (u, v) -> (1 - v, u); k=2: (1 - u, 1 - v);
+    k=3: (u, v) -> (v, 1 - u).
+    """
+    out = []
+    for x, y in centers:
+        u, v = x / W, y / H
+        if k % 4 == 1:
+            u, v = 1.0 - v, u
+        elif k % 4 == 2:
+            u, v = 1.0 - u, 1.0 - v
+        elif k % 4 == 3:
+            u, v = v, 1.0 - u
+        out.append((u * W, v * H))
+    return out
+
+
+def assign_ids_canonical(
+    registration: dict, aligned_holes: list, W: int, H: int
+) -> dict:
+    """Assign canonical registration IDs to holes in a rectified live image.
+
+    Tries the four frame rotations of the canonical centre pattern and
+    keeps the best global match. Same return shape as
+    assign_registered_ids, with mode ``"canonical"``.
+    """
+    reg_holes = registration.get("holes") or []
+    centers = [tuple(h.get("center", (0, 0))) for h in reg_holes]
+    expected = _expected_sizes(registration, aligned_holes)
+    results = []
+    for k in range(4):
+        proj = rotate_centers_canonical(centers, W, H, k)
+        matched = _global_match(proj, aligned_holes, expected)
+        count, mean_d = _match_score(matched, proj, aligned_holes)
+        results.append({
+            "rotation_deg": k * 90, "centers": proj, "matched": matched,
+            "count": count, "mean_dist": mean_d,
+        })
+    results.sort(key=lambda r: (-r["count"], r["mean_dist"]))
+    best = results[0]
+    ambiguous = False
+    if len(results) > 1:
+        second = results[1]
+        if (
+            second["count"] == best["count"] and second["count"] > 0
+            and second["mean_dist"] <= best["mean_dist"] * 1.15 + 2.0
+            and second["matched"] != best["matched"]
+        ):
+            ambiguous = True
+    assignments = []
+    for i, hole in enumerate(reg_holes):
+        entry = {
+            "hole_id": hole.get("hole_id", f"H{i + 1:02d}"),
+            "name": hole.get("name", hole.get("hole_id", f"H{i + 1:02d}")),
+            "nominal_mm": hole.get("nominal_mm"),
+            "live_index": None,
+            "projected_center": best["centers"][i],
+        }
+        if i in best["matched"]:
+            entry["live_index"] = best["matched"][i]
+        assignments.append(entry)
+    return {
+        "assignments": assignments,
+        "mode": "canonical",
+        "rotation_deg": best["rotation_deg"],
+        "ambiguous": ambiguous,
+        "message": (
+            f"Mode kanonik (rectified), rotasi plat {best['rotation_deg']} deg, "
+            f"{best['count']}/{len(reg_holes)} lubang terpasang."
+        ),
+    }
+
+
+def canonical_pattern_check(
+    centers: List[Tuple[float, float]], sizes: List[float], W: int, H: int
+) -> List[int]:
+    """Rotations (deg) under which this centre pattern ALSO fully matches
+    itself, i.e. rotations the pattern cannot distinguish. An empty list
+    means the plate's orientation is uniquely recoverable from its hole
+    pattern in the canonical frame.
+    """
+    fake = [{"center": [float(x), float(y)], "size": float(s)}
+            for (x, y), s in zip(centers, sizes)]
+    ambiguous = []
+    for k in (1, 2, 3):
+        proj = rotate_centers_canonical(centers, W, H, k)
+        matched = _global_match(proj, fake, sizes)
+        if len(matched) == len(centers):
+            ambiguous.append(k * 90)
+    return ambiguous
+
+
+def canonical_size_for_quad(
+    plate_contour: np.ndarray, H: np.ndarray
+) -> Optional[Tuple[int, int]]:
+    """Canonical frame size (W, H) for rectification, sized by calibration.
+
+    The quad corners are mapped through the calibration homography
+    ``H`` (image px -> mm on the measurement plane); the canonical
+    size follows the plate's PHYSICAL extents in mm, at the local
+    mm-per-px scale of ``H`` near the quad. Sizing from raw photo edge
+    lengths instead would bake the perspective into the frame (the
+    far edge is shorter in the photo), turning circles into ellipses
+    of ~10% eccentricity. Returns ``None`` when H is unusable.
+    """
+    if plate_contour is None or H is None:
+        return None
+    H = np.asarray(H, dtype=np.float64).reshape(3, 3)
+    if not np.isfinite(H).all():
+        return None
+    quad = _ordered_plate_quad(plate_contour).astype(np.float64)  # TL TR BR BL
+    pts_mm = cv2.perspectiveTransform(
+        quad.reshape(-1, 1, 2).astype(np.float32), H.astype(np.float32)
+    ).reshape(-1, 2).astype(np.float64)
+    if not np.isfinite(pts_mm).all():
+        return None
+    width_mm = 0.5 * (
+        np.linalg.norm(pts_mm[1] - pts_mm[0])
+        + np.linalg.norm(pts_mm[2] - pts_mm[3])
+    )
+    height_mm = 0.5 * (
+        np.linalg.norm(pts_mm[3] - pts_mm[0])
+        + np.linalg.norm(pts_mm[2] - pts_mm[1])
+    )
+    if width_mm <= 0 or height_mm <= 0:
+        return None
+    # Local mm-per-px of H at the quad centre.
+    centre = quad.mean(axis=0)
+    probe = np.array(
+        [[centre], [centre + (10.0, 0.0)], [centre + (0.0, 10.0)]],
+        dtype=np.float32,
+    )
+    mm = cv2.perspectiveTransform(probe, H.astype(np.float32)).reshape(-1, 2)
+    mpp = 0.5 * (
+        float(np.linalg.norm(mm[1] - mm[0])) / 10.0
+        + float(np.linalg.norm(mm[2] - mm[0])) / 10.0
+    )
+    if mpp <= 0:
+        return None
+    W = int(round(width_mm / mpp))
+    Hh = int(round(height_mm / mpp))
+    W = min(max(W, 50), 4096)
+    Hh = min(max(Hh, 50), 4096)
+    return W, Hh
