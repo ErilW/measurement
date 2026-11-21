@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui.widgets.camera_view import CameraView
+from ui.widgets.image_tree_panel import ImageTreePanel
 from ui.widgets.model_upload_dialog import ModelUploadDialog
 from core.storage import HoleMeasurement, MeasurementRun
 from core.metrology_algorithms import (
@@ -136,32 +137,11 @@ class LivePage(QWidget):
 
         left.addWidget(telemetry_frame)
 
-        # ── Far left: folder image tree (camera alternative) ─────
-        tree_frame = QFrame()
-        tree_frame.setObjectName("panel")
-        tree_layout = QVBoxLayout(tree_frame)
-        tree_layout.setContentsMargins(10, 10, 10, 10)
-        tree_layout.setSpacing(8)
-        lbl_tree = QLabel("FOLDER GAMBAR")
-        lbl_tree.setObjectName("section")
-        tree_layout.addWidget(lbl_tree)
-        self.btn_load_folder = QPushButton("📁 Muat Folder…")
-        self.btn_load_folder.setObjectName("secondary")
-        self.btn_load_folder.clicked.connect(self._load_image_folder)
-        tree_layout.addWidget(self.btn_load_folder)
-        self.btn_camera_mode = QPushButton("📷 Mode Kamera")
-        self.btn_camera_mode.setObjectName("secondary")
-        self.btn_camera_mode.clicked.connect(self._back_to_camera)
-        tree_layout.addWidget(self.btn_camera_mode)
-        self.tree_images = QTreeWidget()
-        self.tree_images.setHeaderLabel("Klik gambar untuk membuka")
-        self.tree_images.itemClicked.connect(self._on_tree_item_clicked)
-        tree_layout.addWidget(self.tree_images, 1)
-        self.lbl_file_status = QLabel("Sumber: kamera")
-        self.lbl_file_status.setWordWrap(True)
-        self.lbl_file_status.setObjectName("muted")
-        tree_layout.addWidget(self.lbl_file_status)
-        root.addWidget(tree_frame, 2)
+        # ── Far left: folder image tree (shared panel) ───────────
+        self.tree_panel = ImageTreePanel(self, show_camera_button=True)
+        self.tree_panel.image_picked.connect(self._on_tree_image_path)
+        self.tree_panel.camera_mode_requested.connect(self._back_to_camera)
+        root.addWidget(self.tree_panel, 2)
 
         root.addLayout(left, 6)
 
@@ -519,37 +499,7 @@ class LivePage(QWidget):
     # ─────────────────────────────────────────────────────────────────
     _IMG_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 
-    def _load_image_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "Pilih Folder Gambar")
-        if not folder:
-            return
-        root_path = Path(folder)
-        self.tree_images.clear()
-        root_item = QTreeWidgetItem(self.tree_images, [root_path.name])
-        root_item.setData(0, Qt.UserRole, str(root_path))
-        count = 0
-        for dirpath, dirnames, filenames in os.walk(root_path):
-            dirnames.sort()
-            rel = Path(dirpath).relative_to(root_path)
-            parent_item = root_item
-            if str(rel) != ".":
-                parent_item = QTreeWidgetItem(root_item, [str(rel)])
-                parent_item.setData(0, Qt.UserRole, str(dirpath))
-            for name in sorted(filenames):
-                if Path(name).suffix.lower() in self._IMG_EXTS:
-                    item = QTreeWidgetItem(parent_item, [name])
-                    item.setData(0, Qt.UserRole, str(Path(dirpath) / name))
-                    count += 1
-        self.tree_images.expandToDepth(1)
-        self.lbl_file_status.setText(
-            f"Folder: {root_path.name} ({count} gambar). Klik satu gambar "
-            "untuk membukanya di tampilan tengah."
-        )
-
-    def _on_tree_item_clicked(self, item, column):
-        path = item.data(0, Qt.UserRole)
-        if not path or Path(path).is_dir():
-            return
+    def _on_tree_image_path(self, path: str):
         image = cv2.imread(path)
         if image is None:
             QMessageBox.warning(self, "Image Error", f"Tidak bisa membaca {path}")
@@ -560,14 +510,14 @@ class LivePage(QWidget):
         self.last_annotated_frame = None
         self.camera.set_frame(image)
         h, w = image.shape[:2]
-        self.lbl_file_status.setText(f"Sumber: file {Path(path).name} ({w}x{h})")
+        self.tree_panel.set_status(f"Sumber: file {Path(path).name} ({w}x{h})")
         self._update_active_calibration()
 
     def _back_to_camera(self):
         self.use_file_image = False
         self.file_image_path = None
         self.last_annotated_frame = None
-        self.lbl_file_status.setText("Sumber: kamera")
+        self.tree_panel.set_status("Sumber: kamera")
 
     def _open_model_dialog(self):
         dlg = ModelUploadDialog(self.controller.sr, self)

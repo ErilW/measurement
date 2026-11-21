@@ -1,278 +1,267 @@
-"""
-Calibration Page for 3D Intrinsic & 2D Planar Metric Calibration.
-Supports saving and switching calibration profiles per (working height + resolution).
-Provides digital ruler tool for physical distance verification.
-"""
+from __future__ import annotations
 
 from pathlib import Path
+
 import cv2
 import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
-    QDoubleSpinBox, QSpinBox, QFrame, QMessageBox, QTabWidget,
-    QCheckBox, QTableWidget, QTableWidgetItem, QComboBox, QLineEdit,
-    QFileDialog
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.calibration_manager import CalibrationProfile
+from core.chessboard_calibration import (
+    calibrate_intrinsics,
+    calibrate_scale_multi,
+    chessboard_scale,
+    find_chessboard,
+    planar_homography,
 )
 from ui.widgets.camera_view import CameraView
-from camera_intrinsic_calibration import IntrinsicCalibration
-from planar_calibration import PlanarCalibration
-from core.calibration_manager import CalibrationProfile
+from ui.widgets.image_tree_panel import ImageTreePanel
 
 
 class CalibrationPage(QWidget):
-    def __init__(self, controller):
+    """Chessboard calibration.
+
+    One target only: a printed chessboard. Views are collected from
+    the camera or from photos picked in the folder tree on the left;
+    the picked photo is shown in the centre view, and Capture View
+    adds whatever is currently displayed. From the views: simple
+    scale (pooled), intrinsics (K, D), or a planar homography H.
+    """
+
+    def __init__(self, controller) -> None:
         super().__init__()
         self.controller = controller
         self.latest_frame = None
-
-        # Calibrator objects
-        self.intrinsic_calib = None
-        self.planar_calib = None
+        self.file_frame = None
+        self.file_path: str | None = None
+        self.views: list[np.ndarray] = []
+        self.ruler_points: list[tuple[float, float]] = []
         self.undistort_active = False
 
-        # Ruler points for planar validation
-        self.ruler_points = []
-
         root = QHBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(14)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(10)
 
-        # ── Left: Interactive Camera View with Zoom & Pan ────────
-        left = QVBoxLayout()
-        left.setSpacing(8)
-        self.camera = CameraView("CHARUCO CALIBRATION & DIGITAL RULER")
+        # ── Left: folder image tree (same panel as other pages) ──
+        self.tree_panel = ImageTreePanel(self, show_camera_button=True)
+        self.tree_panel.setFixedWidth(230)
+        self.tree_panel.image_picked.connect(self._on_tree_image)
+        self.tree_panel.camera_mode_requested.connect(self._back_to_camera)
+        root.addWidget(self.tree_panel)
+
+        # ── Center: view ──────────────────────────────────────────
+        center = QVBoxLayout()
+        self.lbl_profile_banner = QLabel("No active calibration profile")
+        self.lbl_profile_banner.setObjectName("banner")
+        center.addWidget(self.lbl_profile_banner)
+
+        self.camera = CameraView("CALIBRATION VIEW")
         self.camera.image_clicked.connect(self._on_image_clicked)
-        left.addWidget(self.camera, 1)
+        center.addWidget(self.camera, 1)
+        root.addLayout(center, 1)
 
-        # Active Profile Info Banner under camera
-        self.lbl_profile_status = QLabel("Active Profile: None")
-        self.lbl_profile_status.setStyleSheet(
-            "font-size:9.5pt;font-weight:700;color:#1D4ED8;background:#EFF6FF;padding:6px 12px;border-radius:6px;"
-        )
-        left.addWidget(self.lbl_profile_status)
-
-        root.addLayout(left, 7)
-
-        # ── Right: Profile Management & Calibration Panels ──────
-        panel = QFrame()
-        panel.setObjectName("panel")
+        # ── Right: controls ───────────────────────────────────────
+        panel = QWidget()
+        panel.setFixedWidth(390)
         right = QVBoxLayout(panel)
-        right.setContentsMargins(16, 14, 16, 14)
-        right.setSpacing(10)
+        right.setContentsMargins(4, 4, 4, 4)
+        right.setSpacing(8)
 
-        title = QLabel("CALIBRATION PROFILES")
-        title.setObjectName("section")
-        right.addWidget(title)
+        lbl_profiles = QLabel("CALIBRATION PROFILES")
+        lbl_profiles.setStyleSheet("font-weight:700;font-size:9.5pt;color:#334155;")
+        right.addWidget(lbl_profiles)
 
-        # Profile selection & creation card
-        prof_box = QFrame()
-        prof_box.setStyleSheet("background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;padding:8px;")
-        prof_layout = QVBoxLayout(prof_box)
-        prof_layout.setSpacing(6)
-
-        row_prof = QHBoxLayout()
-        row_prof.addWidget(QLabel("Select Profile:"))
+        row_sel = QHBoxLayout()
+        row_sel.addWidget(QLabel("Select Profile:"))
         self.combo_profiles = QComboBox()
         self.combo_profiles.currentIndexChanged.connect(self._on_profile_selected)
-        row_prof.addWidget(self.combo_profiles, 1)
-        prof_layout.addLayout(row_prof)
+        row_sel.addWidget(self.combo_profiles, 1)
+        right.addLayout(row_sel)
 
-        row_ht = QHBoxLayout()
-        row_ht.addWidget(QLabel("Working Height:"))
+        row_h = QHBoxLayout()
+        row_h.addWidget(QLabel("Working Height:"))
         self.edit_height = QLineEdit("25cm")
-        self.edit_height.setPlaceholderText("e.g. 25cm, 30cm")
-        row_ht.addWidget(self.edit_height)
+        row_h.addWidget(self.edit_height, 1)
+        row_h.addWidget(QLabel("Res:"))
+        self.lbl_cur_res = QLabel("—")
+        row_h.addWidget(self.lbl_cur_res)
+        right.addLayout(row_h)
 
-        self.lbl_cur_res = QLabel("3840×2160")
-        self.lbl_cur_res.setStyleSheet("font-weight:700;color:#0F172A;")
-        row_ht.addWidget(QLabel("Res:"))
-        row_ht.addWidget(self.lbl_cur_res)
-        prof_layout.addLayout(row_ht)
-
-        btn_prof_row = QHBoxLayout()
+        row_btns = QHBoxLayout()
         self.btn_new_profile = QPushButton("+ New Profile")
         self.btn_new_profile.setObjectName("secondary")
         self.btn_new_profile.clicked.connect(self._create_new_profile)
-        btn_prof_row.addWidget(self.btn_new_profile)
-
+        row_btns.addWidget(self.btn_new_profile)
         self.btn_save_profile = QPushButton("💾 Save Profile")
-        self.btn_save_profile.setObjectName("primary")
+        self.btn_save_profile.setObjectName("secondary")
         self.btn_save_profile.clicked.connect(self._save_current_profile)
-        btn_prof_row.addWidget(self.btn_save_profile)
+        row_btns.addWidget(self.btn_save_profile)
+        self.btn_delete_profile = QPushButton("🗑")
+        self.btn_delete_profile.setObjectName("secondary")
+        self.btn_delete_profile.clicked.connect(self._delete_current_profile)
+        row_btns.addWidget(self.btn_delete_profile)
+        right.addLayout(row_btns)
 
-        self.btn_del_profile = QPushButton("🗑 Delete")
-        self.btn_del_profile.setObjectName("danger")
-        self.btn_del_profile.clicked.connect(self._delete_current_profile)
-        btn_prof_row.addWidget(self.btn_del_profile)
-        prof_layout.addLayout(btn_prof_row)
-
-        right.addWidget(prof_box)
-
-        # ── Simple multi-photo scale calibration ─────────────────
-        simple_box = QFrame()
-        simple_box.setStyleSheet("background:#FFFBEB;border:1px solid #F59E0B;border-radius:8px;padding:8px;")
-        simple_layout = QVBoxLayout(simple_box)
-        simple_layout.setSpacing(6)
-        lbl_simple = QLabel("KALIBRASI SIMPLE (MULTI FOTO)")
-        lbl_simple.setStyleSheet("font-weight:800;font-size:9.5pt;color:#92400E;")
-        simple_layout.addWidget(lbl_simple)
-        lbl_simple_desc = QLabel(
-            "Pilih beberapa foto papan ChArUco sekaligus. Skala mm/px "
-            "dihitung per foto dari jarak antar sudut papan, lalu "
-            "digabung dengan median. Hasilnya disimpan sebagai profil "
-            "dengan skala saja, langsung bisa dipakai pengukuran."
-        )
-        lbl_simple_desc.setWordWrap(True)
-        lbl_simple_desc.setStyleSheet("font-size:8.5pt;color:#78350F;")
-        simple_layout.addWidget(lbl_simple_desc)
-        self.btn_simple_calib = QPushButton("📁 Pilih Foto Papan (bisa banyak)…")
-        self.btn_simple_calib.setObjectName("primary")
-        self.btn_simple_calib.clicked.connect(self._run_simple_calibration)
-        simple_layout.addWidget(self.btn_simple_calib)
-        self.lbl_simple_status = QLabel("Belum ada kalibrasi simple.")
-        self.lbl_simple_status.setWordWrap(True)
-        self.lbl_simple_status.setStyleSheet("font-size:8.5pt;color:#334155;")
-        simple_layout.addWidget(self.lbl_simple_status)
-        right.addWidget(simple_box)
-
-        # ChArUco Board Configuration
-        board_group = QFrame()
-        board_layout = QVBoxLayout(board_group)
-        board_layout.setContentsMargins(0, 0, 0, 0)
-        board_layout.setSpacing(4)
-
-        lbl_board = QLabel("ChArUco Board Setup:")
+        # Chessboard setup
+        lbl_board = QLabel("Chessboard Setup (inner corners):")
         lbl_board.setStyleSheet("font-weight:700;font-size:9pt;color:#334155;")
-        board_layout.addWidget(lbl_board)
-
+        right.addWidget(lbl_board)
         param_grid = QHBoxLayout()
         self.spin_square = QDoubleSpinBox()
         self.spin_square.setRange(5, 200)
         self.spin_square.setValue(35.0)
         self.spin_square.setSuffix(" mm")
-        self.spin_square.valueChanged.connect(self._recreate_calibrators)
-
-        self.spin_marker = QDoubleSpinBox()
-        self.spin_marker.setRange(5, 200)
-        self.spin_marker.setValue(20.0)
-        self.spin_marker.setSuffix(" mm")
-        self.spin_marker.valueChanged.connect(self._recreate_calibrators)
-
         self.spin_cols = QSpinBox()
-        self.spin_cols.setRange(3, 20)
-        self.spin_cols.setValue(5)
-        self.spin_cols.valueChanged.connect(self._recreate_calibrators)
-
+        self.spin_cols.setRange(2, 30)
+        self.spin_cols.setValue(6)
         self.spin_rows = QSpinBox()
-        self.spin_rows.setRange(3, 20)
-        self.spin_rows.setValue(7)
-        self.spin_rows.valueChanged.connect(self._recreate_calibrators)
-
-        for lbl, w in (("Square", self.spin_square), ("Marker", self.spin_marker), ("Cols", self.spin_cols), ("Rows", self.spin_rows)):
+        self.spin_rows.setRange(2, 30)
+        self.spin_rows.setValue(4)
+        for lbl, w in (("Square", self.spin_square), ("Cols", self.spin_cols), ("Rows", self.spin_rows)):
             col_l = QVBoxLayout()
             col_l.addWidget(QLabel(lbl))
             col_l.addWidget(w)
             param_grid.addLayout(col_l)
+        right.addLayout(param_grid)
 
-        board_layout.addLayout(param_grid)
-        right.addWidget(board_group)
-
-        # ── Calibration Tabs (Intrinsic vs Planar) ───────────────
-        self.tabs = QTabWidget()
-
-        # Tab 1: Intrinsic 3D Distortion (K, D)
-        tab_intrinsic = QWidget()
-        int_layout = QVBoxLayout(tab_intrinsic)
-        int_layout.setSpacing(8)
-
-        self.chk_undistort = QCheckBox("Show Undistorted Live Stream")
-        self.chk_undistort.toggled.connect(self._on_toggle_undistort)
-        int_layout.addWidget(self.chk_undistort)
-
+        # Views
+        lbl_views = QLabel("Calibration Views:")
+        lbl_views.setStyleSheet("font-weight:700;font-size:9pt;color:#334155;")
+        right.addWidget(lbl_views)
         self.btn_capture_view = QPushButton("📸 Capture View")
-        self.btn_capture_view.setObjectName("secondary")
-        self.btn_capture_view.clicked.connect(self.capture_intrinsic_view)
-        int_layout.addWidget(self.btn_capture_view)
-
-        btn_views_row = QHBoxLayout()
+        self.btn_capture_view.setObjectName("primary")
+        self.btn_capture_view.clicked.connect(self.capture_view)
+        right.addWidget(self.btn_capture_view)
+        row_views = QHBoxLayout()
         self.btn_remove_view = QPushButton("Remove Last")
         self.btn_remove_view.setObjectName("secondary")
         self.btn_remove_view.clicked.connect(self.remove_last_view)
-        btn_views_row.addWidget(self.btn_remove_view)
-
+        row_views.addWidget(self.btn_remove_view)
         self.btn_clear_views = QPushButton("Clear All")
         self.btn_clear_views.setObjectName("secondary")
         self.btn_clear_views.clicked.connect(self.clear_views)
-        btn_views_row.addWidget(self.btn_clear_views)
-        int_layout.addLayout(btn_views_row)
+        row_views.addWidget(self.btn_clear_views)
+        right.addLayout(row_views)
+        self.lbl_views = QLabel("Views: 0")
+        self.lbl_views.setObjectName("muted")
+        right.addWidget(self.lbl_views)
 
-        self.btn_calibrate_int = QPushButton("⚡ Calibrate Intrinsics (K, D)")
-        self.btn_calibrate_int.setObjectName("primary")
-        self.btn_calibrate_int.clicked.connect(self.calibrate_intrinsics)
-        int_layout.addWidget(self.btn_calibrate_int)
+        # Actions
+        self.btn_simple = QPushButton("⚖ Kalibrasi Simple (Skala dari Views)")
+        self.btn_simple.setObjectName("primary")
+        self.btn_simple.clicked.connect(self.run_simple_scale)
+        right.addWidget(self.btn_simple)
 
-        self.lbl_int_status = QLabel("Need at least 5 diverse views.")
-        self.lbl_int_status.setWordWrap(True)
-        self.lbl_int_status.setObjectName("muted")
-        int_layout.addWidget(self.lbl_int_status)
-        int_layout.addStretch(1)
+        self.btn_intrinsic = QPushButton("⚡ Calibrate Intrinsics (K, D)")
+        self.btn_intrinsic.setObjectName("secondary")
+        self.btn_intrinsic.clicked.connect(self.run_intrinsics)
+        right.addWidget(self.btn_intrinsic)
 
-        self.tabs.addTab(tab_intrinsic, "Intrinsic (3D)")
+        self.btn_planar = QPushButton("📐 Compute Planar Homography (H)")
+        self.btn_planar.setObjectName("secondary")
+        self.btn_planar.clicked.connect(self.run_planar)
+        right.addWidget(self.btn_planar)
 
-        # Tab 2: Planar Homography Metric (H)
-        tab_planar = QWidget()
-        pl_layout = QVBoxLayout(tab_planar)
-        pl_layout.setSpacing(8)
+        self.chk_undistort = QCheckBox("Show Undistorted Live Stream")
+        self.chk_undistort.toggled.connect(self._on_toggle_undistort)
+        right.addWidget(self.chk_undistort)
 
-        self.btn_compute_h = QPushButton("📐 Compute Planar Homography (H)")
-        self.btn_compute_h.setObjectName("primary")
-        self.btn_compute_h.clicked.connect(self.compute_planar_homography)
-        pl_layout.addWidget(self.btn_compute_h)
-
-        btn_ruler_row = QHBoxLayout()
-        self.btn_clear_ruler = QPushButton("Clear Ruler Points")
+        row_ruler = QHBoxLayout()
+        self.lbl_ruler = QLabel("Ruler: klik 2 titik di gambar (pakai skala profil).")
+        self.lbl_ruler.setWordWrap(True)
+        self.lbl_ruler.setObjectName("muted")
+        row_ruler.addWidget(self.lbl_ruler, 1)
+        self.btn_clear_ruler = QPushButton("Clear")
         self.btn_clear_ruler.setObjectName("secondary")
         self.btn_clear_ruler.clicked.connect(self.clear_ruler)
-        btn_ruler_row.addWidget(self.btn_clear_ruler)
-        pl_layout.addLayout(btn_ruler_row)
+        row_ruler.addWidget(self.btn_clear_ruler)
+        right.addLayout(row_ruler)
 
-        self.lbl_planar_status = QLabel("Place ChArUco board flat under lens and compute H.")
-        self.lbl_planar_status.setWordWrap(True)
-        self.lbl_planar_status.setObjectName("muted")
-        pl_layout.addWidget(self.lbl_planar_status)
+        self.lbl_status = QLabel("Pilih profil, kumpulkan view dari kamera atau foto, lalu jalankan kalibrasi.")
+        self.lbl_status.setWordWrap(True)
+        self.lbl_status.setObjectName("muted")
+        right.addWidget(self.lbl_status)
 
-        self.table_planar = QTableWidget(0, 2)
-        self.table_planar.setHorizontalHeaderLabels(["Metric", "Value"])
-        self.table_planar.horizontalHeader().setStretchLastSection(True)
-        pl_layout.addWidget(self.table_planar, 1)
+        self.table_results = QTableWidget(0, 2)
+        self.table_results.setHorizontalHeaderLabels(["Metric", "Value"])
+        self.table_results.horizontalHeader().setStretchLastSection(True)
+        right.addWidget(self.table_results, 1)
 
-        self.tabs.addTab(tab_planar, "Planar Metric (H)")
-        right.addWidget(self.tabs, 1)
+        root.addWidget(panel)
 
-        root.addWidget(panel, 3)
-
-        # Initialize calibrators
-        self._recreate_calibrators()
-
-        # Connect live frames
         controller.frame_ready.connect(self._on_frame)
-
-        # Refresh profiles list
         self.refresh_profiles_list()
 
+    # ── helpers ───────────────────────────────────────────────────
+    def _pattern(self):
+        return (self.spin_cols.value(), self.spin_rows.value())
+
+    def _square(self):
+        return float(self.spin_square.value())
+
+    def _displayed(self):
+        return self.file_frame if self.file_frame is not None else self.latest_frame
+
+    def _update_banner(self, p: CalibrationProfile | None):
+        if p is None:
+            self.lbl_profile_banner.setText("No active calibration profile")
+            return
+        has_k = "K:✓" if p.camera_matrix is not None else "K:✗"
+        has_h = "H:✓" if p.H is not None else "H:✗"
+        scale = f" | Scale: {p.scale_mm_per_px:.4f} mm/px" if p.scale_mm_per_px > 0 else ""
+        self.lbl_profile_banner.setText(
+            f"Active: {p.height_label} @ {p.resolution_w}x{p.resolution_h} [{has_k}, {has_h}]{scale}"
+        )
+
+    def _set_results(self, rows: list[tuple[str, str]]):
+        self.table_results.setRowCount(len(rows))
+        for r, (k, v) in enumerate(rows):
+            self.table_results.setItem(r, 0, QTableWidgetItem(k))
+            self.table_results.setItem(r, 1, QTableWidgetItem(v))
+
+    def _ensure_profile(self, ref_image) -> CalibrationProfile:
+        p = self.controller.active_profile
+        if p is not None:
+            return p
+        h, w = ref_image.shape[:2]
+        ht = self.edit_height.text().strip() or "25cm"
+        existing = self.controller.calibration.find_profile(ht, w, h)
+        if existing is not None:
+            self.controller.set_active_profile(existing)
+            self._update_banner(existing)
+            return existing
+        p = self.controller.calibration.new_profile(ht, w, h)
+        self.controller.set_active_profile(p)
+        self._update_banner(p)
+        return p
+
+    # ── profiles ──────────────────────────────────────────────────
     def refresh_profiles_list(self):
         self.combo_profiles.blockSignals(True)
         self.combo_profiles.clear()
         profiles = self.controller.calibration.list_profiles()
-
-        if self.latest_frame is not None:
-            cur_h, cur_w = self.latest_frame.shape[:2]
+        src = self._displayed()
+        if src is not None:
+            cur_h, cur_w = src.shape[:2]
         else:
             cur_w = int(self.controller.camera_config.get("resolution_w", 3840))
             cur_h = int(self.controller.camera_config.get("resolution_h", 2160))
         self.lbl_cur_res.setText(f"{cur_w}×{cur_h}")
-
         current_height = self.edit_height.text().strip() or "25cm"
         match_idx = -1
         for i, p in enumerate(profiles):
@@ -284,16 +273,13 @@ class CalibrationPage(QWidget):
             if (p.height_label == current_height and p.resolution_w == cur_w
                     and p.resolution_h == cur_h and match_idx == -1):
                 match_idx = i
-
         self.combo_profiles.addItem("+ Create New Profile", "NEW")
-
         if match_idx >= 0:
             self.combo_profiles.setCurrentIndex(match_idx)
             self._load_profile_into_ui(profiles[match_idx])
         else:
             self.combo_profiles.setCurrentIndex(self.combo_profiles.count() - 1)
             self._create_new_profile()
-
         self.combo_profiles.blockSignals(False)
 
     def _on_profile_selected(self, index):
@@ -306,135 +292,28 @@ class CalibrationPage(QWidget):
             self._load_profile_into_ui(p)
 
     def _load_profile_into_ui(self, p: CalibrationProfile):
-        # Calibration state must never leak between profiles.
-        self._recreate_calibrators()
-        self.intrinsic_calib.all_charuco_corners.clear()
-        self.intrinsic_calib.all_charuco_ids.clear()
-        self.intrinsic_calib.image_size = (p.resolution_w, p.resolution_h)
-        self.planar_calib.image_width = p.resolution_w
-        self.planar_calib.image_height = p.resolution_h
-        self.planar_calib.H = None
-        self.planar_calib.H_inv = None
-        self.chk_undistort.blockSignals(True)
-        self.chk_undistort.setChecked(False)
-        self.chk_undistort.blockSignals(False)
-        self.undistort_active = False
-
+        self.views.clear()
+        self._update_views_label()
+        self.ruler_points.clear()
         self.controller.set_active_profile(p)
         self.edit_height.setText(p.height_label)
         self.lbl_cur_res.setText(f"{p.resolution_w}×{p.resolution_h}")
-
-        # Load K, D into intrinsic calibrator
-        if p.camera_matrix is not None and p.dist_coeffs is not None:
-            self.intrinsic_calib.camera_matrix = np.array(p.camera_matrix, dtype=np.float64)
-            self.intrinsic_calib.dist_coeffs = np.array(p.dist_coeffs, dtype=np.float64)
-            self.intrinsic_calib.calibration_rms = p.intrinsic_rms
-            self.chk_undistort.setEnabled(True)
-            self.lbl_int_status.setText(f"✓ Intrinsic K, D loaded. RMS error: {p.intrinsic_rms:.4f} px.")
-        else:
-            self.intrinsic_calib.camera_matrix = None
-            self.intrinsic_calib.dist_coeffs = None
-            self.intrinsic_calib.calibration_rms = None
-            self.chk_undistort.setEnabled(False)
-            self.lbl_int_status.setText("Intrinsic K,D are not calibrated for this profile.")
-
-        # H is usable only when its coordinate domain is explicitly known.
-        if p.H is not None and p.coordinate_domain == "undistorted":
-            self.planar_calib.H = np.array(p.H, dtype=np.float64)
-            self.planar_calib.H_inv = np.array(p.H_inv, dtype=np.float64) if p.H_inv is not None else np.linalg.inv(self.planar_calib.H)
-            self._update_planar_table(p)
-            self.lbl_planar_status.setText(
-                f"✓ Planar H loaded (undistorted). RMSE: {p.planar_fit_rmse:.4f} mm."
-            )
-        else:
-            self.planar_calib.H = None
-            self.planar_calib.H_inv = None
-            self.table_planar.setRowCount(0)
-            if p.H is not None:
-                self.lbl_planar_status.setText(
-                    "⚠ Existing H has unknown coordinate domain. Recompute H for this profile."
-                )
-            else:
-                self.lbl_planar_status.setText("Planar H is not calibrated for this profile.")
-
-        self._update_profile_banner(p)
-
-    def _update_profile_banner(self, p: CalibrationProfile):
-        has_k = "K:✓" if p.camera_matrix is not None else "K:✗"
-        has_h = "H:✓" if p.H is not None else "H:✗"
-        self.lbl_profile_status.setText(
-            f"Active: {p.height_label} @ {p.resolution_w}×{p.resolution_h} [{has_k}, {has_h}] | "
-            f"Scale: {p.scale_mm_per_px:.4f} mm/px ({1.0/p.scale_mm_per_px:.1f} px/mm)" if p.scale_mm_per_px > 0 else
-            f"Active: {p.height_label} @ {p.resolution_w}×{p.resolution_h} [{has_k}, {has_h}]"
-        )
-
-    def _run_simple_calibration(self):
-        """Simple scale calibration pooled over multiple board photos."""
-        from core.simple_calibration import calibrate_simple
-
-        paths, _ = QFileDialog.getOpenFileNames(
-            self, "Pilih Foto Papan ChArUco (bisa banyak)", "",
-            "Images (*.png *.jpg *.jpeg *.bmp *.tiff)",
-        )
-        if not paths:
-            return
-        images, names = [], []
-        for path in paths:
-            img = cv2.imread(path)
-            if img is not None:
-                images.append(img)
-                names.append(Path(path).name)
-        if not images:
-            QMessageBox.warning(self, "Kalibrasi Simple", "Tidak ada foto yang bisa dibaca.")
-            return
-
-        result = calibrate_simple(
-            images,
-            square_size_mm=float(self.spin_square.value()),
-            marker_size_mm=float(self.spin_marker.value()),
-            pattern_size=(int(self.spin_cols.value()), int(self.spin_rows.value())),
-        )
-        lines = []
-        for name, per in zip(names, result["per_photo"]):
-            if per is None:
-                lines.append(f"✗ {name}: papan tidak terdeteksi")
-            else:
-                lines.append(
-                    f"✓ {name}: {per['scale_mm_per_px']:.5f} mm/px "
-                    f"({per['n_corners']} sudut)"
-                )
-        if result["scale_mm_per_px"] is None:
-            self.lbl_simple_status.setText("\n".join(lines))
-            QMessageBox.warning(
-                self, "Kalibrasi Simple",
-                "Papan tidak terdeteksi di semua foto. Profil tidak dibuat.",
-            )
-            return
-
-        scale = float(result["scale_mm_per_px"])
-        h, w = images[0].shape[:2]
-        ht = self.edit_height.text().strip() or "25cm"
-        p = self.controller.calibration.find_profile(ht, w, h)
-        if p is None:
-            p = self.controller.calibration.new_profile(ht, w, h)
-        p.scale_mm_per_px = scale
-        p.notes = "Simple multi-photo: " + "; ".join(
-            f"{n}={per['scale_mm_per_px']:.5f}" if per else f"{n}=gagal"
-            for n, per in zip(names, result["per_photo"])
-        )
-        path = self.controller.calibration.save_profile(p)
-        self.controller.set_active_profile(p)
-        self.refresh_profiles_list()
-        self._load_profile_into_ui(p)
-        lines.append(
-            f"→ Skala gabungan (median {result['n_ok']} foto): {scale:.5f} mm/px "
-            f"({1.0 / scale:.2f} px/mm), disimpan ke profil '{p.height_label}' ({path.name})."
-        )
-        self.lbl_simple_status.setText("\n".join(lines))
+        self._update_banner(p)
+        rows = []
+        if p.scale_mm_per_px > 0:
+            rows.append(("Scale", f"{p.scale_mm_per_px:.5f} mm/px ({1.0 / p.scale_mm_per_px:.3f} px/mm)"))
+        if p.camera_matrix is not None:
+            rows.append(("Intrinsics", f"K, D ada (RMS {p.intrinsic_rms:.4f} px)" if p.intrinsic_rms else "K, D ada"))
+        if p.H is not None:
+            rows.append(("Planar H", "ada"))
+        self._set_results(rows)
+        self.lbl_status.setText(f"Profil '{p.height_label}' dimuat.")
+        self.chk_undistort.setEnabled(p.camera_matrix is not None)
 
     def _create_new_profile(self):
-        if self.latest_frame is not None:
-            h, w = self.latest_frame.shape[:2]
+        src = self._displayed()
+        if src is not None:
+            h, w = src.shape[:2]
         else:
             w = int(self.controller.camera_config.get("resolution_w", 3840))
             h = int(self.controller.camera_config.get("resolution_h", 2160))
@@ -442,19 +321,15 @@ class CalibrationPage(QWidget):
         existing = self.controller.calibration.find_profile(ht, w, h)
         if existing is not None:
             self._load_profile_into_ui(existing)
-            self.lbl_int_status.setText("Existing profile loaded. Recalibrate only if intentionally required.")
+            self.lbl_status.setText("Profil dengan tinggi dan resolusi ini sudah ada, dimuat.")
             return
-
         p = self.controller.calibration.new_profile(ht, w, h)
         self.controller.set_active_profile(p)
-        self._recreate_calibrators()
-        self.intrinsic_calib.image_size = (w, h)
-        self.planar_calib.image_width = w
-        self.planar_calib.image_height = h
-        self._update_profile_banner(p)
-        self.lbl_int_status.setText("New profile created. Capture at least 5 views for 3D calibration.")
-        self.lbl_planar_status.setText("Compute Planar H for this profile.")
-        self.table_planar.setRowCount(0)
+        self.views.clear()
+        self._update_views_label()
+        self._update_banner(p)
+        self._set_results([])
+        self.lbl_status.setText("Profil baru dibuat. Kumpulkan view lalu jalankan kalibrasi.")
 
     def _save_current_profile(self):
         p = self.controller.active_profile
@@ -474,200 +349,167 @@ class CalibrationPage(QWidget):
             self.controller.calibration.delete_profile(p.profile_id)
             self.refresh_profiles_list()
 
-    def _recreate_calibrators(self):
-        sq = self.spin_square.value()
-        mk = self.spin_marker.value()
-        cols = self.spin_cols.value()
-        rows = self.spin_rows.value()
-        self.intrinsic_calib = IntrinsicCalibration(sq, mk, (cols, rows))
-        self.planar_calib = PlanarCalibration(square_size_mm=sq, marker_size_mm=mk, pattern_size=(cols, rows))
+    # ── image sources ─────────────────────────────────────────────
+    def _on_frame(self, frame, timestamp):
+        self.latest_frame = frame.copy()
+        if self.file_frame is not None or not self.camera.isVisible():
+            return
+        display = frame.copy()
+        if self.undistort_active:
+            p = self.controller.active_profile
+            if p is not None and p.camera_matrix is not None and p.dist_coeffs is not None:
+                try:
+                    display = cv2.undistort(
+                        display,
+                        np.array(p.camera_matrix, dtype=np.float64),
+                        np.array(p.dist_coeffs, dtype=np.float64),
+                    )
+                except Exception:
+                    pass
+        self.camera.set_frame(display)
+
+    def _on_tree_image(self, path: str):
+        img = cv2.imread(path)
+        if img is None:
+            self.tree_panel.set_status(f"Gagal membaca: {path}")
+            return
+        self.file_frame = img
+        self.file_path = path
+        self.ruler_points.clear()
+        self.camera.set_frame(img)
+        self.tree_panel.set_status(f"Sumber: file {Path(path).name} ({img.shape[1]}x{img.shape[0]})")
+
+    def _back_to_camera(self):
+        self.file_frame = None
+        self.file_path = None
+        self.tree_panel.set_status("Sumber: kamera")
+        if self.latest_frame is not None:
+            self.camera.set_frame(self.latest_frame)
 
     def _on_toggle_undistort(self, checked):
         self.undistort_active = checked
 
-    def _on_frame(self, frame, timestamp):
-        self.latest_frame = frame.copy()
-        if not self.camera.isVisible():
+    # ── views ─────────────────────────────────────────────────────
+    def _update_views_label(self, extra: str = ""):
+        self.lbl_views.setText(f"Views: {len(self.views)}{extra}")
+
+    def capture_view(self):
+        src = self._displayed()
+        if src is None:
+            QMessageBox.warning(self, "No Image", "Tidak ada gambar: kamera belum jalan dan belum ada foto dipilih.")
             return
-
-        display = frame.copy()
-
-        # Undistort preview if checked
-        if self.undistort_active and self.intrinsic_calib and self.intrinsic_calib.camera_matrix is not None:
-            try:
-                display = self.intrinsic_calib.undistort_image(display)
-            except Exception:
-                pass
-
-        tab_idx = self.tabs.currentIndex()
-        if tab_idx == 0:
-            # Intrinsic live corner feedback
-            ok, corners, ids = self.intrinsic_calib.add_frame(display)
-            if ok and corners is not None and ids is not None and len(corners) > 0:
-                cv2.aruco.drawDetectedCornersCharuco(display, corners, ids, (0, 255, 0))
-                diverse, reason = self.intrinsic_calib.check_diversity(corners, ids)
-                text = "READY TO CAPTURE" if diverse else f"Duplicate: {reason}"
-                color = (0, 255, 0) if diverse else (0, 165, 255)
-                cv2.putText(display, text, (30, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.0, color, 2)
-            else:
-                cv2.putText(display, "ChArUco board not detected", (30, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 165, 255), 2)
-
-            cnt_txt = f"Captured Views: {len(self.intrinsic_calib.all_charuco_corners)}"
-            cv2.putText(display, cnt_txt, (30, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 0), 2)
-
-        elif tab_idx == 1:
-            # Digital ruler overlay
-            p = self.controller.active_profile
-            for pt in self.ruler_points:
-                cv2.circle(display, (int(pt[0]), int(pt[1])), 6, (0, 255, 255), -1)
-
-            if len(self.ruler_points) >= 2 and p and p.H is not None:
-                p1, p2 = self.ruler_points[-2], self.ruler_points[-1]
-                cv2.line(display, (int(p1[0]), int(p1[1])), (int(p2[0]), int(p2[1])), (0, 255, 255), 2)
-                try:
-                    H = np.array(p.H, dtype=np.float64)
-                    pts = np.array([[p1[0], p1[1]], [p2[0], p2[1]]], dtype=np.float32).reshape(-1, 1, 2)
-                    pts_mm = cv2.perspectiveTransform(pts, H).reshape(-1, 2)
-                    dist_mm = float(np.hypot(pts_mm[1, 0] - pts_mm[0, 0], pts_mm[1, 1] - pts_mm[0, 1]))
-                    mid_x, mid_y = int((p1[0] + p2[0]) / 2), int((p1[1] + p2[1]) / 2)
-                    cv2.putText(display, f"{dist_mm:.2f} mm", (mid_x + 10, mid_y - 10),
-                                cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 255), 2)
-                except Exception:
-                    pass
-
-        self.camera.set_frame(display)
-
-    def capture_intrinsic_view(self):
-        if self.latest_frame is None:
-            QMessageBox.warning(self, "Camera", "Start camera first.")
-            return
-
-        frame = self.latest_frame.copy()
-        ok, corners, ids = self.intrinsic_calib.add_frame(frame)
-        if not ok or corners is None or ids is None or len(corners) < 6:
-            self.lbl_int_status.setText("❌ Board not detected. Ensure board is visible and clear.")
-            return
-
-        diverse, reason = self.intrinsic_calib.check_diversity(corners, ids)
-        if not diverse:
-            self.lbl_int_status.setText(f"⚠ Cannot capture: {reason}")
-            return
-
-        self.intrinsic_calib.commit_frame(corners, ids)
-        n = len(self.intrinsic_calib.all_charuco_corners)
-        self.lbl_int_status.setText(f"✓ View {n} captured ({len(corners)} corners).")
+        self.views.append(src.copy())
+        corners, _used = find_chessboard(src, self._pattern())
+        note = f"papan terdeteksi ({len(corners)} sudut)" if corners is not None else "papan TIDAK terdeteksi di view ini"
+        self._update_views_label()
+        self.lbl_status.setText(f"View {len(self.views)} ditambahkan: {note}.")
 
     def remove_last_view(self):
-        if self.intrinsic_calib and self.intrinsic_calib.all_charuco_corners:
-            self.intrinsic_calib.all_charuco_corners.pop()
-            self.intrinsic_calib.all_charuco_ids.pop()
-            self.lbl_int_status.setText(f"Views remaining: {len(self.intrinsic_calib.all_charuco_corners)}")
+        if self.views:
+            self.views.pop()
+            self._update_views_label()
 
     def clear_views(self):
-        if self.intrinsic_calib:
-            self.intrinsic_calib.all_charuco_corners.clear()
-            self.intrinsic_calib.all_charuco_ids.clear()
-            self.lbl_int_status.setText("All views cleared.")
+        self.views.clear()
+        self._update_views_label()
 
-    def calibrate_intrinsics(self):
-        if not self.intrinsic_calib or len(self.intrinsic_calib.all_charuco_corners) < 5:
-            QMessageBox.warning(self, "Calibration", "Capture at least 5 diverse views first.")
+    # ── calibration actions ───────────────────────────────────────
+    def run_simple_scale(self):
+        if not self.views:
+            QMessageBox.warning(self, "No Views", "Kumpulkan minimal 1 view papan dulu (Capture View dari kamera atau foto).")
             return
+        result = calibrate_scale_multi(self.views, self._square(), self._pattern())
+        rows, lines = [], []
+        for i, per in enumerate(result["per_image"], 1):
+            if "scale_mm_per_px" in per:
+                lines.append(f"View {i}: {per['scale_mm_per_px']:.5f} mm/px ({per['n_corners']} sudut)")
+                rows.append((f"View {i}", f"{per['scale_mm_per_px']:.5f} mm/px"))
+            else:
+                lines.append(f"View {i}: ✗ {per['error']}")
+                rows.append((f"View {i}", "✗ tidak terdeteksi"))
+        if result["scale_mm_per_px"] is None:
+            self._set_results(rows)
+            self.lbl_status.setText("Kalibrasi simple gagal: tidak ada view dengan papan terdeteksi.")
+            return
+        p = self._ensure_profile(self.views[0])
+        p.scale_mm_per_px = float(result["scale_mm_per_px"])
+        path = self.controller.calibration.save_profile(p)
+        self._update_banner(p)
+        rows.append(("Skala gabungan", f"{p.scale_mm_per_px:.5f} mm/px (median {result['n_ok']} view)"))
+        self._set_results(rows)
+        self.lbl_status.setText(
+            f"✓ Skala gabungan {p.scale_mm_per_px:.5f} mm/px dari {result['n_ok']} view, "
+            f"disimpan ke profil '{p.height_label}' ({path.name})."
+        )
 
-        try:
-            rms = self.intrinsic_calib.calibrate()
+    def run_intrinsics(self):
+        if len(self.views) < 5:
+            QMessageBox.warning(self, "Views Kurang", "Kalibrasi intrinsik perlu minimal 5 view papan dari sudut dan posisi beragam.")
+            return
+        result = calibrate_intrinsics(self.views, self._square(), self._pattern())
+        if "error" in result:
+            self.lbl_status.setText(f"Kalibrasi intrinsik gagal: {result['error']}")
+            return
+        p = self._ensure_profile(self.views[0])
+        p.camera_matrix = np.array(result["camera_matrix"]).tolist()
+        p.dist_coeffs = np.array(result["dist_coeffs"]).tolist()
+        p.intrinsic_rms = float(result["rms"])
+        path = self.controller.calibration.save_profile(p)
+        self._update_banner(p)
+        self.chk_undistort.setEnabled(True)
+        self._set_results([
+            ("Views dipakai", str(result["n_views_used"])),
+            ("RMS", f"{result['rms']:.4f} px"),
+            ("K", "tersimpan di profil"),
+            ("D", "tersimpan di profil"),
+        ])
+        self.lbl_status.setText(
+            f"✓ Intrinsik selesai: RMS {result['rms']:.4f} px dari {result['n_views_used']} view, "
+            f"disimpan ke profil '{p.height_label}' ({path.name})."
+        )
+
+    def run_planar(self):
+        src = self._displayed()
+        if src is None:
+            QMessageBox.warning(self, "No Image", "Tidak ada gambar yang ditampilkan.")
+            return
+        result = planar_homography(src, self._square(), self._pattern())
+        if "error" in result:
+            self.lbl_status.setText(f"Planar H gagal: {result['error']}")
+            return
+        p = self._ensure_profile(src)
+        p.H = np.array(result["H"]).tolist()
+        p.coordinate_domain = "raw"
+        if result["scale_mm_per_px"]:
+            p.scale_mm_per_px = float(result["scale_mm_per_px"])
+        path = self.controller.calibration.save_profile(p)
+        self._update_banner(p)
+        self._set_results([
+            ("Sudut dipakai", str(result["n_corners"])),
+            ("Scale (dari H)", f"{p.scale_mm_per_px:.5f} mm/px" if p.scale_mm_per_px > 0 else "—"),
+            ("H", "tersimpan di profil (px -> mm, citra mentah)"),
+        ])
+        self.lbl_status.setText(
+            f"✓ Planar H dihitung dari gambar yang ditampilkan dan disimpan ke profil "
+            f"'{p.height_label}' ({path.name})."
+        )
+
+    # ── ruler (scale-based) ───────────────────────────────────────
+    def _on_image_clicked(self, x: float, y: float):
+        self.ruler_points.append((x, y))
+        if len(self.ruler_points) > 2:
+            self.ruler_points = self.ruler_points[-2:]
+        if len(self.ruler_points) == 2:
+            (x1, y1), (x2, y2) = self.ruler_points
+            dist_px = float(np.hypot(x2 - x1, y2 - y1))
             p = self.controller.active_profile
-            if p:
-                p.camera_matrix = self.intrinsic_calib.camera_matrix.tolist()
-                p.dist_coeffs = self.intrinsic_calib.dist_coeffs.tolist()
-                p.intrinsic_rms = float(rms)
-                p.num_views = len(self.intrinsic_calib.all_charuco_corners)
-                self.controller.calibration.save_profile(p)
-                self._update_profile_banner(p)
-
-            self.chk_undistort.setEnabled(True)
-            msg = f"✓ Calibrated Intrinsics!\nRMS Error: {rms:.4f} px\nSaved into profile '{p.height_label}'."
-            self.lbl_int_status.setText(msg)
-            QMessageBox.information(self, "Intrinsic Calibration", msg)
-        except Exception as exc:
-            QMessageBox.critical(self, "Calibration Failed", f"Error:\n{exc}")
-
-    def compute_planar_homography(self):
-        if self.latest_frame is None:
-            QMessageBox.warning(self, "Camera", "Start camera first.")
-            return
-
-        p = self.controller.active_profile
-        if p is None or p.camera_matrix is None or p.dist_coeffs is None:
-            QMessageBox.warning(self, "Intrinsic Calibration Required",
-                                "Calibrate K,D for this exact resolution profile before computing planar H.")
-            return
-        frame = self.latest_frame.copy()
-        if (frame.shape[1], frame.shape[0]) != (p.resolution_w, p.resolution_h):
-            QMessageBox.critical(self, "Resolution Mismatch",
-                                 f"Profile is {p.resolution_w}×{p.resolution_h}, but live frame is {frame.shape[1]}×{frame.shape[0]}.")
-            return
-        try:
-            frame = cv2.undistort(frame, np.asarray(p.camera_matrix, dtype=np.float64),
-                                  np.asarray(p.dist_coeffs, dtype=np.float64))
-        except Exception as exc:
-            QMessageBox.critical(self, "Undistortion Failed", str(exc))
-            return
-        corners, ids = self.planar_calib.detect_pattern(frame)
-        if corners is None or len(corners) < 4:
-            self.lbl_planar_status.setText("❌ ChArUco pattern not found on current frame.")
-            return
-
-        try:
-            H, inliers = self.planar_calib.calculate_homography(corners, ids)
-            metrics = self.planar_calib.validate_calibration(corners, ids)
-            cv_metrics = self.planar_calib.run_cross_validation(corners, ids)
-
-            # Compute approximate scale mm/px from H
-            H_inv = np.linalg.inv(H)
-            p0 = cv2.perspectiveTransform(np.array([[[100, 100]]], dtype=np.float32), H)[0][0]
-            p1 = cv2.perspectiveTransform(np.array([[[200, 100]]], dtype=np.float32), H)[0][0]
-            scale_mm_per_px = float(np.hypot(p1[0] - p0[0], p1[1] - p0[1]) / 100.0)
-
-            p = self.controller.active_profile
-            if p:
-                p.H = H.tolist()
-                p.H_inv = H_inv.tolist()
-                p.coordinate_domain = "undistorted"
-                p.planar_fit_rmse = float(metrics.get("fit_rmse_mm", 0.0))
-                p.planar_cv_rmse = float(cv_metrics.get("cv_rmse_mm", 0.0))
-                p.planar_inliers = int(self.planar_calib.number_final_inliers)
-                p.planar_total = int(self.planar_calib.number_detected_corners)
-                p.scale_mm_per_px = scale_mm_per_px
-                self.controller.calibration.save_profile(p)
-                self._update_profile_banner(p)
-                self._update_planar_table(p)
-
-            self.lbl_planar_status.setText(f"✓ Saved H to profile '{p.height_label}'. Scale: {scale_mm_per_px:.4f} mm/px.")
-        except Exception as exc:
-            self.lbl_planar_status.setText(f"❌ Planar error: {exc}")
-
-    def _update_planar_table(self, p: CalibrationProfile):
-        items = [
-            ("Inliers", f"{p.planar_inliers} / {p.planar_total}"),
-            ("Fit RMSE", f"{p.planar_fit_rmse:.4f} mm"),
-            ("CV RMSE", f"{p.planar_cv_rmse:.4f} mm"),
-            ("Scale (mm/px)", f"{p.scale_mm_per_px:.4f} mm/px"),
-            ("Density (px/mm)", f"{1.0 / p.scale_mm_per_px:.2f} px/mm" if p.scale_mm_per_px > 0 else "-"),
-        ]
-        self.table_planar.setRowCount(len(items))
-        for r, (k, v) in enumerate(items):
-            self.table_planar.setItem(r, 0, QTableWidgetItem(k))
-            self.table_planar.setItem(r, 1, QTableWidgetItem(v))
-
-    def _on_image_clicked(self, x, y):
-        if self.tabs.currentIndex() == 1:
-            self.ruler_points.append((x, y))
-            if len(self.ruler_points) > 2:
-                self.ruler_points = self.ruler_points[-2:]
+            if p is not None and p.scale_mm_per_px > 0:
+                self.lbl_ruler.setText(
+                    f"Ruler: {dist_px:.1f} px x {p.scale_mm_per_px:.5f} mm/px = {dist_px * p.scale_mm_per_px:.3f} mm"
+                )
+            else:
+                self.lbl_ruler.setText(f"Ruler: {dist_px:.1f} px (profil belum punya skala)")
 
     def clear_ruler(self):
         self.ruler_points.clear()
-
-    def on_activated(self):
-        self.refresh_profiles_list()
+        self.lbl_ruler.setText("Ruler: klik 2 titik di gambar (pakai skala profil).")
