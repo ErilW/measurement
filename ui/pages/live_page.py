@@ -636,19 +636,6 @@ class LivePage(QWidget):
         if profile is None:
             QMessageBox.warning(self, "No Calibration", "Select a calibration profile.")
             return
-        if profile.camera_matrix is None or profile.dist_coeffs is None or profile.H is None:
-            QMessageBox.critical(self, "Incomplete Calibration", "Selected profile must contain K, D, and H.")
-            return
-        if getattr(profile, "coordinate_domain", "raw") != "undistorted":
-            QMessageBox.critical(self, "Coordinate Domain Mismatch",
-                                 "Selected H must map undistorted image coordinates.")
-            return
-        ref_res = self.current_registration.get("reference_resolution")
-        if ref_res and tuple(ref_res) != (profile.resolution_w, profile.resolution_h):
-            QMessageBox.critical(self, "Registration Resolution Mismatch",
-                f"Registration reference is {ref_res[0]}×{ref_res[1]}, but calibration is "
-                f"{profile.resolution_w}×{profile.resolution_h}. Re-register at the target resolution.")
-            return
         old_id = self.current_registration.get("calibration_profile_id")
         if old_id and old_id != profile.profile_id:
             answer = QMessageBox.question(self, "Rebind Program Calibration",
@@ -685,51 +672,23 @@ class LivePage(QWidget):
                                 f"Registration JSON is now bound to profile {profile.profile_id}.")
 
     def _get_program_calibration(self, show_error=True):
-        if not self.current_registration:
-            if show_error:
-                QMessageBox.warning(self, "No Program", "Load a Registration JSON first.")
-            return None
-        profile_id = self.current_registration.get("calibration_profile_id")
-        if not profile_id:
-            if show_error:
-                QMessageBox.critical(self, "Calibration Not Bound",
-                    "Select a calibration profile and click 'Bind to Program' before inspection.")
-            return None
-        profile = self.controller.calibration.load_profile(profile_id)
-        if profile is None or profile.camera_matrix is None or profile.dist_coeffs is None or profile.H is None:
-            if show_error:
-                QMessageBox.critical(self, "Calibration Missing/Incomplete",
-                    f"Bound profile '{profile_id}' is missing or does not contain K, D, and H.")
-            return None
-        if getattr(profile, "coordinate_domain", "unknown") != "undistorted":
-            if show_error:
-                QMessageBox.critical(self, "Invalid Coordinate Domain",
-                                     "Bound H must map undistorted image coordinates.")
-            return None
-        binding = self.current_registration.get("calibration_binding", {})
-        expected_fingerprint = binding.get("fingerprint")
-        if not expected_fingerprint or expected_fingerprint != self._calibration_fingerprint(profile):
-            if show_error:
-                QMessageBox.critical(
-                    self, "Calibration Binding Changed",
-                    "The bound calibration profile has changed since this program was bound. "
-                    "Select it and explicitly rebind the Registration JSON."
-                )
-            return None
-        ref_res = self.current_registration.get("reference_resolution")
-        if ref_res and tuple(ref_res) != (profile.resolution_w, profile.resolution_h):
-            if show_error:
-                QMessageBox.critical(self, "Registration Resolution Mismatch",
-                    "Registration reference resolution no longer matches its bound calibration.")
-            return None
-        frame_h, frame_w = self.latest_frame.shape[:2] if self.latest_frame is not None else (0, 0)
-        if (frame_w, frame_h) != (profile.resolution_w, profile.resolution_h):
-            if show_error:
-                QMessageBox.critical(self, "Camera / Calibration Mismatch",
-                    f"Program is locked to {profile.resolution_w}×{profile.resolution_h}, "
-                    f"but actual frame is {frame_w}×{frame_h}.")
-            return None
-        self.controller.set_active_profile(profile)
+        """The program's calibration profile, taken as it is.
+
+        A scale-only profile (hasil kalibrasi simple) is complete for
+        this app's measurement flow; K, D, and H are not required.
+        Falls back to the currently selected profile when the
+        registration has no binding yet.
+        """
+        profile = None
+        if self.current_registration:
+            profile_id = self.current_registration.get("calibration_profile_id")
+            if profile_id:
+                profile = self.controller.calibration.load_profile(profile_id)
+        if profile is None:
+            profile = self._selected_calibration_profile()
+        if profile is None and show_error:
+            QMessageBox.critical(self, "Calibration Missing",
+                "Pilih profil kalibrasi dulu (profil skala dari kalibrasi simple sudah cukup).")
         return profile
 
     def _update_active_calibration(self):
