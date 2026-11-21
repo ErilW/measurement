@@ -17,6 +17,7 @@ from ui.pages.live_page import LivePage
 from ui.pages.register_page import RegisterPage
 from ui.pages.calibration_page import CalibrationPage
 from ui.pages.camera_page import CameraPage
+from ui.widgets.image_tree_panel import ImageTreePanel
 
 
 class MainWindow(QMainWindow):
@@ -120,6 +121,15 @@ class MainWindow(QMainWindow):
         nav.addStretch(1)
         layout.addLayout(nav)
 
+        # ── ONE shared folder image tree for all pages ───────────
+        # A single module/instance: load a folder once, click an
+        # image, and it goes to whichever page is currently open.
+        self.image_panel = ImageTreePanel(self, show_camera_button=True)
+        self.image_panel.setFixedWidth(240)
+        controller.image_panel = self.image_panel
+        self.image_panel.image_picked.connect(self._dispatch_tree_image)
+        self.image_panel.camera_mode_requested.connect(self._dispatch_camera_mode)
+
         # ── Main 4 pages stacked widget ────────────────────────
         self.stack = QStackedWidget()
         self.pages = {
@@ -130,7 +140,11 @@ class MainWindow(QMainWindow):
         }
         for page in self.pages.values():
             self.stack.addWidget(page)
-        layout.addWidget(self.stack, 1)
+        body = QHBoxLayout()
+        body.setSpacing(12)
+        body.addWidget(self.image_panel)
+        body.addWidget(self.stack, 1)
+        layout.addLayout(body, 1)
 
         self.setCentralWidget(root)
 
@@ -170,6 +184,20 @@ class MainWindow(QMainWindow):
             self.controller.stop_camera()
         else:
             self.controller.start_camera()
+
+    def _dispatch_tree_image(self, path):
+        image = cv2.imread(path)
+        page = self.stack.currentWidget()
+        if image is None:
+            self.image_panel.set_status(f"Gagal membaca: {path}")
+            return
+        if hasattr(page, "accept_tree_image"):
+            page.accept_tree_image(image, path)
+
+    def _dispatch_camera_mode(self):
+        page = self.stack.currentWidget()
+        if hasattr(page, "accept_camera_mode"):
+            page.accept_camera_mode()
 
     def show_page(self, key):
         self.stack.setCurrentWidget(self.pages[key])

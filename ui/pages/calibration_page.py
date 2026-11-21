@@ -30,7 +30,6 @@ from core.chessboard_calibration import (
     planar_homography,
 )
 from ui.widgets.camera_view import CameraView
-from ui.widgets.image_tree_panel import ImageTreePanel
 
 
 class CalibrationPage(QWidget):
@@ -56,13 +55,6 @@ class CalibrationPage(QWidget):
         root = QHBoxLayout(self)
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(10)
-
-        # ── Left: folder image tree (same panel as other pages) ──
-        self.tree_panel = ImageTreePanel(self, show_camera_button=True)
-        self.tree_panel.setFixedWidth(230)
-        self.tree_panel.image_picked.connect(self._on_tree_image)
-        self.tree_panel.camera_mode_requested.connect(self._back_to_camera)
-        root.addWidget(self.tree_panel)
 
         # ── Center: view ──────────────────────────────────────────
         center = QVBoxLayout()
@@ -368,23 +360,27 @@ class CalibrationPage(QWidget):
                     pass
         self.camera.set_frame(display)
 
-    def _on_tree_image(self, path: str):
-        img = cv2.imread(path)
-        if img is None:
-            self.tree_panel.set_status(f"Gagal membaca: {path}")
-            return
-        self.file_frame = img
+    def _panel_status(self, text: str):
+        panel = getattr(self.controller, "image_panel", None)
+        if panel is not None:
+            panel.set_status(text)
+
+    def accept_tree_image(self, image, path: str):
+        self.file_frame = image
         self.file_path = path
         self.ruler_points.clear()
-        self.camera.set_frame(img)
-        self.tree_panel.set_status(f"Sumber: file {Path(path).name} ({img.shape[1]}x{img.shape[0]})")
+        self.camera.set_frame(image)
+        self._panel_status(f"Sumber: file {Path(path).name} ({image.shape[1]}x{image.shape[0]})")
 
-    def _back_to_camera(self):
+    def accept_camera_mode(self):
         self.file_frame = None
         self.file_path = None
-        self.tree_panel.set_status("Sumber: kamera")
+        self._panel_status("Sumber: kamera")
         if self.latest_frame is not None:
             self.camera.set_frame(self.latest_frame)
+
+    def on_activated(self):
+        self.refresh_profiles_list()
 
     def _on_toggle_undistort(self, checked):
         self.undistort_active = checked

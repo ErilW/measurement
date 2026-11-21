@@ -17,7 +17,6 @@ from PySide6.QtWidgets import (
 )
 
 from ui.widgets.camera_view import CameraView
-from ui.widgets.image_tree_panel import ImageTreePanel
 from ui.widgets.model_upload_dialog import ModelUploadDialog
 from core.storage import HoleMeasurement, MeasurementRun
 from core.metrology_algorithms import (
@@ -137,11 +136,6 @@ class LivePage(QWidget):
 
         left.addWidget(telemetry_frame)
 
-        # ── Far left: folder image tree (shared panel) ───────────
-        self.tree_panel = ImageTreePanel(self, show_camera_button=True)
-        self.tree_panel.image_picked.connect(self._on_tree_image_path)
-        self.tree_panel.camera_mode_requested.connect(self._back_to_camera)
-        root.addWidget(self.tree_panel, 2)
 
         root.addLayout(left, 6)
 
@@ -499,25 +493,26 @@ class LivePage(QWidget):
     # ─────────────────────────────────────────────────────────────────
     _IMG_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 
-    def _on_tree_image_path(self, path: str):
-        image = cv2.imread(path)
-        if image is None:
-            QMessageBox.warning(self, "Image Error", f"Tidak bisa membaca {path}")
-            return
+    def _panel_status(self, text: str):
+        panel = getattr(self.controller, "image_panel", None)
+        if panel is not None:
+            panel.set_status(text)
+
+    def accept_tree_image(self, image, path: str):
         self.use_file_image = True
         self.file_image_path = Path(path)
         self.latest_frame = image
         self.last_annotated_frame = None
         self.camera.set_frame(image)
         h, w = image.shape[:2]
-        self.tree_panel.set_status(f"Sumber: file {Path(path).name} ({w}x{h})")
+        self._panel_status(f"Sumber: file {Path(path).name} ({w}x{h})")
         self._update_active_calibration()
 
-    def _back_to_camera(self):
+    def accept_camera_mode(self):
         self.use_file_image = False
         self.file_image_path = None
         self.last_annotated_frame = None
-        self.tree_panel.set_status("Sumber: kamera")
+        self._panel_status("Sumber: kamera")
 
     def _open_model_dialog(self):
         dlg = ModelUploadDialog(self.controller.sr, self)

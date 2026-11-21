@@ -22,7 +22,6 @@ from PySide6.QtWidgets import (
     QFileDialog, QFrame, QHeaderView, QSpinBox, QDoubleSpinBox, QComboBox, QCheckBox
 )
 from ui.widgets.camera_view import CameraView
-from ui.widgets.image_tree_panel import ImageTreePanel
 
 
 class RegisterPage(QWidget):
@@ -43,12 +42,6 @@ class RegisterPage(QWidget):
         root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(14)
-
-        # ── Far left: folder image tree (same panel as other pages) ──
-        self.tree_panel = ImageTreePanel(self, show_camera_button=False)
-        self.tree_panel.setFixedWidth(230)
-        self.tree_panel.image_picked.connect(self._on_tree_image)
-        root.addWidget(self.tree_panel)
 
         # ── Left: Interactive Reference Image Viewport ───────────
         left = QVBoxLayout()
@@ -256,11 +249,7 @@ class RegisterPage(QWidget):
         h, w = image.shape[:2]
         self.info_lbl.setText(f"✓ Loaded {Path(path).name} ({w}×{h} px). Click 'Detect Blobs'.")
 
-    def _on_tree_image(self, path: str):
-        image = cv2.imread(path)
-        if image is None:
-            self.tree_panel.set_status(f"Gagal membaca: {path}")
-            return
+    def accept_tree_image(self, image, path: str):
         self.reference = image
         self.plate_contour = None
         self.candidates = []
@@ -273,7 +262,9 @@ class RegisterPage(QWidget):
         self.camera.set_frame(image)
         h, w = image.shape[:2]
         self.info_lbl.setText(f"✓ Loaded {Path(path).name} ({w}×{h} px). Click 'Detect Blobs'.")
-        self.tree_panel.set_status(f"Sumber: file {Path(path).name} ({w}x{h})")
+        panel = getattr(self.controller, "image_panel", None)
+        if panel is not None:
+            panel.set_status(f"Sumber: file {Path(path).name} ({w}x{h})")
 
     def _find_plate_roi(self, gray: np.ndarray):
         return find_plate_roi(gray)
