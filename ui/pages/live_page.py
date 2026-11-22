@@ -76,8 +76,7 @@ class LivePage(QWidget):
         self.grid_runs_history: List[MeasurementRun] = []
         self.last_grid_csv_path: Optional[str] = None
 
-        self.chk_bins: Dict[str, QCheckBox] = {}
-        self.chk_subpixs: Dict[str, QCheckBox] = {}
+        self.chk_methods4: Dict[str, QCheckBox] = {}
         self._prepared_models = set()
         self._prepare_thread = None
         self.chk_models: Dict[str, QCheckBox] = {}
@@ -235,6 +234,8 @@ class LivePage(QWidget):
         row_s2.addWidget(QLabel("Metode Ukur:"))
         self.combo_method = QComboBox()
         self.combo_method.addItems(MEASURE_METHODS)
+        from core.stage4_battery import BATTERY_METHODS as _BATT2
+        self.combo_method.addItems(_BATT2)
         row_s2.addWidget(self.combo_method, 1)
         bs_layout.addLayout(row_s2)
 
@@ -269,8 +270,8 @@ class LivePage(QWidget):
         chk_layout.setContentsMargins(6, 6, 6, 6)
         chk_layout.setSpacing(8)
 
-        # --- Checklist 1: Binarization Algorithm ---
-        grp_bin = QGroupBox("1. Binarization Algorithm (Biner Conversion)")
+        # --- Checklist 1: Stage-4 battery methods ---
+        grp_bin = QGroupBox("1. Metode Tahap 4 (Baterai Pengukuran Misi)")
         grp_bin.setStyleSheet("font-weight:700;color:#0F172A;font-size:8.5pt;")
         l_bin = QVBoxLayout(grp_bin)
         l_bin.setSpacing(2)
@@ -278,64 +279,32 @@ class LivePage(QWidget):
         row_b_btns = QHBoxLayout()
         btn_bin_all = QPushButton("Select All")
         btn_bin_all.setFixedHeight(20)
-        btn_bin_all.clicked.connect(lambda: self._set_checklist_group(self.chk_bins, True))
+        btn_bin_all.clicked.connect(lambda: self._set_checklist_group(self.chk_methods4, True))
         btn_bin_none = QPushButton("Clear")
         btn_bin_none.setFixedHeight(20)
-        btn_bin_none.clicked.connect(lambda: self._set_checklist_group(self.chk_bins, False))
+        btn_bin_none.clicked.connect(lambda: self._set_checklist_group(self.chk_methods4, False))
         row_b_btns.addWidget(btn_bin_all)
         row_b_btns.addWidget(btn_bin_none)
         row_b_btns.addStretch(1)
         l_bin.addLayout(row_b_btns)
 
-        row_b_items = QHBoxLayout()
-        for b_name in BINARIZATION_METHODS:
-            chk = QCheckBox(b_name)
-            chk.setChecked(b_name == "Otsu")  # default Otsu checked
+        from core.stage4_battery import BATTERY_METHODS as _BATT
+        met_grid = QHBoxLayout()
+        met_col1 = QVBoxLayout()
+        met_col2 = QVBoxLayout()
+        for idx, m_name in enumerate(_BATT):
+            chk = QCheckBox(m_name)
+            chk.setChecked(True)
             chk.stateChanged.connect(self._update_grid_combinations_count)
-            self.chk_bins[b_name] = chk
-            row_b_items.addWidget(chk)
-        row_b_items.addStretch(1)
-        l_bin.addLayout(row_b_items)
+            self.chk_methods4[m_name] = chk
+            (met_col1 if idx < 5 else met_col2).addWidget(chk)
+        met_grid.addLayout(met_col1)
+        met_grid.addLayout(met_col2)
+        l_bin.addLayout(met_grid)
         chk_layout.addWidget(grp_bin)
 
-        # --- Checklist 2: Subpixel Edge & Circle Fitting ---
-        grp_sub = QGroupBox("2. Subpixel Edge & Circle Detection Algorithm")
-        grp_sub.setStyleSheet("font-weight:700;color:#0F172A;font-size:8.5pt;")
-        l_sub = QVBoxLayout(grp_sub)
-        l_sub.setSpacing(2)
-
-        row_s_btns = QHBoxLayout()
-        btn_sub_all = QPushButton("Select All")
-        btn_sub_all.setFixedHeight(20)
-        btn_sub_all.clicked.connect(lambda: self._set_checklist_group(self.chk_subpixs, True))
-        btn_sub_none = QPushButton("Clear")
-        btn_sub_none.setFixedHeight(20)
-        btn_sub_none.clicked.connect(lambda: self._set_checklist_group(self.chk_subpixs, False))
-        row_s_btns.addWidget(btn_sub_all)
-        row_s_btns.addWidget(btn_sub_none)
-        row_s_btns.addStretch(1)
-        l_sub.addLayout(row_s_btns)
-
-        # 2-column checklist for subpixels
-        sub_grid_lay = QHBoxLayout()
-        sub_col1 = QVBoxLayout()
-        sub_col2 = QVBoxLayout()
-        for idx, s_name in enumerate(SUBPIXEL_METHODS):
-            chk = QCheckBox(s_name.replace("_", " "))
-            chk.setChecked(s_name == "Sobel_Parabola")  # Sobel + Parabola default
-            chk.stateChanged.connect(self._update_grid_combinations_count)
-            self.chk_subpixs[s_name] = chk
-            if idx < 4:
-                sub_col1.addWidget(chk)
-            else:
-                sub_col2.addWidget(chk)
-        sub_grid_lay.addLayout(sub_col1)
-        sub_grid_lay.addLayout(sub_col2)
-        l_sub.addLayout(sub_grid_lay)
-        chk_layout.addWidget(grp_sub)
-
         # --- Checklist 3: Super-Resolution Models ---
-        self.grp_model = QGroupBox("3. Super-Resolution Models")
+        self.grp_model = QGroupBox("2. Super-Resolution Models")
         self.grp_model.setStyleSheet("font-weight:700;color:#0F172A;font-size:8.5pt;")
         l_mod = QVBoxLayout(self.grp_model)
         l_mod.setSpacing(2)
@@ -361,7 +330,7 @@ class LivePage(QWidget):
 
         # Grid Action Bar
         action_bar = QHBoxLayout()
-        self.lbl_combinations_count = QLabel("Combinations: 1 Binarization × 1 Subpixel × 2 Models = 2 Runs")
+        self.lbl_combinations_count = QLabel("Combinations: 9 Metode Tahap 4 × 2 Models = 18 Runs")
         self.lbl_combinations_count.setStyleSheet("font-weight:700;color:#1D4ED8;font-size:8.5pt;")
         action_bar.addWidget(self.lbl_combinations_count, 1)
 
@@ -388,9 +357,9 @@ class LivePage(QWidget):
         tg_layout.addWidget(self.progress_bar)
 
         # Results Ranking Matrix Table
-        self.table_grid_matrix = QTableWidget(0, 10)
+        self.table_grid_matrix = QTableWidget(0, 9)
         self.table_grid_matrix.setHorizontalHeaderLabels([
-            "Rank", "Model", "Binarization", "Subpixel Method",
+            "Rank", "Model", "Metode Tahap 4",
             "Holes", "Bias (mm)", "MAE (mm)", "SD (mm)", "MaxAE (mm)", "Pass Rate"
         ])
         self.table_grid_matrix.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
@@ -492,14 +461,13 @@ class LivePage(QWidget):
         self._update_grid_combinations_count()
 
     def _update_grid_combinations_count(self):
-        n_bin = sum(1 for c in self.chk_bins.values() if c.isChecked())
-        n_sub = sum(1 for c in self.chk_subpixs.values() if c.isChecked())
+        n_met = sum(1 for c in self.chk_methods4.values() if c.isChecked())
         n_mod = sum(1 for c in self.chk_models.values() if c.isChecked())
-        total = n_bin * n_sub * n_mod
+        total = n_met * n_mod
         holes_n = len(self.current_registration.get("holes", [])) if self.current_registration else 0
         tot_meas = total * holes_n
         self.lbl_combinations_count.setText(
-            f"Combinations: {n_bin} Bin × {n_sub} Subpixel × {n_mod} Models = {total} Runs ({tot_meas} measurements)"
+            f"Combinations: {n_met} Metode Tahap 4 × {n_mod} Models = {total} Runs ({tot_meas} measurements)"
         )
 
     def _on_frame(self, frame: np.ndarray, timestamp: float):
@@ -996,7 +964,19 @@ class LivePage(QWidget):
                     try:
                         pass  # sr_crop computed in the batch step above
                         factor = sr_crop.shape[1] / float(crop.shape[1])
-                        if method.startswith("MIC"):
+                        from core.stage4_battery import BATTERY_METHODS as _BATT3
+                        if method in _BATT3:
+                            gray_b = (
+                                cv2.cvtColor(sr_crop, cv2.COLOR_BGR2GRAY)
+                                if sr_crop.ndim == 3 else sr_crop
+                            )
+                            from core.stage4_battery import measure_battery
+                            batt = measure_battery(gray_b, factor, scale / factor)
+                            d_batt = batt[method][0]
+                            if np.isfinite(d_batt) and d_batt > 0:
+                                measured_d_mm = float(d_batt) / factor * scale
+                                valid_measurement = measured_d_mm > 0.0
+                        elif method.startswith("MIC"):
                             res_mic = measure_hole_mic(sr_crop)
                             if "diameter_px" in res_mic:
                                 measured_d_mm = (
@@ -1152,31 +1132,29 @@ class LivePage(QWidget):
     # Combinatorial Grid Search Experiment Runner
     # ─────────────────────────────────────────────────────────────────
     def run_grid_search_experiment(self):
-        """Start the background grid search worker across all checked algorithms."""
+        """Start the grid worker: selected models x stage-4 battery methods."""
         if self.latest_frame is None:
-            QMessageBox.warning(self, "No Live Feed", "Camera feed is not running.")
+            QMessageBox.warning(self, "No Image", "Belum ada gambar. Muat foto dari tree atau nyalakan kamera.")
             return
-
         if not self.current_registration:
             QMessageBox.warning(self, "No Plate", "Please load a Plate Registration JSON first.")
             return
 
-        sel_bins = [name for name, chk in self.chk_bins.items() if chk.isChecked()]
-        sel_subs = [name for name, chk in self.chk_subpixs.items() if chk.isChecked()]
-        sel_mods = [name for name, chk in self.chk_models.items() if chk.isChecked()]
-
-        if not sel_bins:
-            QMessageBox.warning(self, "Checklist Incomplete", "Please select at least 1 Binarization method.")
-            return
-        if not sel_subs:
-            QMessageBox.warning(self, "Checklist Incomplete", "Please select at least 1 Subpixel method.")
+        sel_methods = [n for n, c in self.chk_methods4.items() if c.isChecked()]
+        sel_mods = [n for n, c in self.chk_models.items() if c.isChecked()]
+        if not sel_methods:
+            QMessageBox.warning(self, "Checklist Incomplete", "Pilih minimal 1 metode Tahap 4.")
             return
         if not sel_mods:
-            QMessageBox.warning(self, "Checklist Incomplete", "Please select at least 1 Super-Resolution model.")
+            QMessageBox.warning(self, "Checklist Incomplete", "Pilih minimal 1 model SR.")
             return
 
-        prof = self._get_program_calibration()
-        if prof is None:
+        scale, prof, _note = self._resolve_scale()
+        if scale is None:
+            QMessageBox.critical(
+                self, "Calibration Missing",
+                "Profil kalibrasi terpilih tidak punya skala mm/px.",
+            )
             return
 
         self.btn_run_grid.setEnabled(False)
@@ -1186,21 +1164,17 @@ class LivePage(QWidget):
         self.table_grid_matrix.setRowCount(0)
         self.grid_runs_history.clear()
 
-        # Grid worker crops in the same RAW pixel domain as Registration JSON.
-        # It undistorts extracted contour points before applying the bound H.
-        raw_frame = self.latest_frame.copy()
-
         self.grid_worker = GridSearchWorker(
-            frame=raw_frame,
+            frame=self.latest_frame.copy(),
             registration=self.current_registration,
-            calib_profile=prof,
-            selected_binarizations=sel_bins,
-            selected_subpixels=sel_subs,
+            scale_mm_per_px=scale,
+            height_label=prof.height_label if prof is not None else "",
+            calibration_profile_id=prof.profile_id if prof is not None else "",
+            selected_methods=sel_methods,
             selected_models=sel_mods,
             tolerance=self.spin_tolerance.value(),
             sr_controller=self.controller.sr,
             storage=self.controller.storage,
-            camera_config=self.controller.camera_config,
             parent=self,
         )
         self.grid_worker.progress.connect(self._on_grid_progress)
@@ -1236,22 +1210,21 @@ class LivePage(QWidget):
 
             self.table_grid_matrix.setItem(rank - 1, 0, QTableWidgetItem(f"#{rank}"))
             self.table_grid_matrix.setItem(rank - 1, 1, QTableWidgetItem(r.model))
-            self.table_grid_matrix.setItem(rank - 1, 2, QTableWidgetItem(r.binarization_method))
-            self.table_grid_matrix.setItem(rank - 1, 3, QTableWidgetItem(r.subpixel_method))
-            self.table_grid_matrix.setItem(rank - 1, 4, QTableWidgetItem(str(tot_count)))
-            self.table_grid_matrix.setItem(rank - 1, 5, QTableWidgetItem(f"{r.bias_mm:+.4f}"))
+            self.table_grid_matrix.setItem(rank - 1, 2, QTableWidgetItem(r.subpixel_method))
+            self.table_grid_matrix.setItem(rank - 1, 3, QTableWidgetItem(str(tot_count)))
+            self.table_grid_matrix.setItem(rank - 1, 4, QTableWidgetItem(f"{r.bias_mm:+.4f}"))
 
             item_mae = QTableWidgetItem(f"{r.mae_mm:.4f}")
             if r.mae_mm <= 0.05:
                 item_mae.setForeground(Qt.darkGreen)
-            self.table_grid_matrix.setItem(rank - 1, 6, item_mae)
+            self.table_grid_matrix.setItem(rank - 1, 5, item_mae)
 
-            self.table_grid_matrix.setItem(rank - 1, 7, QTableWidgetItem(f"{r.sd_mm:.4f}"))
-            self.table_grid_matrix.setItem(rank - 1, 8, QTableWidgetItem(f"{r.max_ae_mm:.4f}"))
+            self.table_grid_matrix.setItem(rank - 1, 6, QTableWidgetItem(f"{r.sd_mm:.4f}"))
+            self.table_grid_matrix.setItem(rank - 1, 7, QTableWidgetItem(f"{r.max_ae_mm:.4f}"))
 
             item_pass = QTableWidgetItem(f"{pass_rate:.1f}% ({pass_count}/{tot_count})")
             item_pass.setForeground(Qt.darkGreen if pass_rate >= 80.0 else (Qt.red if pass_rate < 50.0 else Qt.darkYellow))
-            self.table_grid_matrix.setItem(rank - 1, 9, item_pass)
+            self.table_grid_matrix.setItem(rank - 1, 8, item_pass)
 
     def _on_grid_finished_all(self, all_runs: List[MeasurementRun], csv_path: str):
         self.last_grid_csv_path = csv_path
