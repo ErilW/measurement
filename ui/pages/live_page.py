@@ -54,6 +54,10 @@ class _PrepareModelThread(QThread):
             self._sr.prepare_model(self._name)
             self.done.emit(self._name)
         except Exception as exc:  # surfaced verbatim to the user
+            import traceback
+            print(f"[prepare] model {self._name} GAGAL disiapkan, "
+                  f"traceback lengkap:", flush=True)
+            traceback.print_exc()
             self.failed.emit(self._name, str(exc))
 
 

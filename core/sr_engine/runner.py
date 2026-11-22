@@ -75,9 +75,11 @@ def run_engine_batch(model, images, work_dir, log=None):
     if not shutil.which("wget"):
         env["PATH"] = str(_ENGINE_DIR / "shims") + os.pathsep + env.get("PATH", "")
 
+    banner = (f"[sr_engine] {model}: menjalankan engine "
+              f"({len(images)} gambar, python={_python_exe()})")
+    print(banner, flush=True)
     if log:
-        log(f"[sr_engine] {model}: menjalankan engine "
-            f"({len(images)} gambar, python={_python_exe()})")
+        log(banner)
     proc = subprocess.Popen(
         [_python_exe(), script],
         cwd=str(work_dir), env=env,
@@ -91,6 +93,7 @@ def run_engine_batch(model, images, work_dir, log=None):
         tail.append(line)
         if len(tail) > 40:
             tail.pop(0)
+        print(f"[sr_engine] {line}", flush=True)
         if log:
             log(f"[sr_engine] {line}")
     rc = proc.wait()

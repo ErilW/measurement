@@ -68,11 +68,16 @@ def _download_once(url, dest):
         url, headers={"User-Agent": "Mozilla/5.0 (SR engine downloader)"}
     )
     with urllib.request.urlopen(req, timeout=300) as resp, open(dest, "wb") as fh:
+        note(f"HTTP {resp.status} dari {url} "
+             f"(Content-Length: {resp.headers.get('Content-Length')})")
+        written = 0
         while True:
             chunk = resp.read(1 << 20)
             if not chunk:
                 break
             fh.write(chunk)
+            written += len(chunk)
+        note(f"unduhan selesai: {written} byte tertulis ke {dest}")
 
 
 def fetch_weights():
@@ -83,8 +88,10 @@ def fetch_weights():
     tar_path = os.path.join(WORKDIR, "model_pytorch.tar")
     for attempt in range(1, 5):
         try:
+            note(f"+ download {WEIGHTS_TAR_URL} -> {tar_path}")
             _download_once(WEIGHTS_TAR_URL, tar_path)
-            if os.path.getsize(tar_path) > 400_000_000:
+            tar_size = os.path.getsize(tar_path)
+            if tar_size > 400_000_000:
                 with tarfile.open(tar_path) as tar:
                     for member in tar.getmembers():
                         if os.path.basename(member.name) == "EDSR_x4.pt":
@@ -93,17 +100,21 @@ def fetch_weights():
                             break
                 if os.path.exists(target):
                     return target
-            note(f"tar attempt {attempt}: unexpected content, retrying")
+            note(f"tar attempt {attempt}: unexpected content "
+                 f"({tar_size} byte, expected > 400000000), retrying")
         except Exception as exc:  # noqa: BLE001
             note(f"tar attempt {attempt} failed: {exc}")
         time.sleep(5)
     note("falling back to the direct official weights file")
     for attempt in range(1, 5):
         try:
+            note(f"+ download {WEIGHTS_DIRECT_URL} -> {target}")
             _download_once(WEIGHTS_DIRECT_URL, target)
-            if os.path.getsize(target) > 100_000_000:
+            direct_size = os.path.getsize(target)
+            if direct_size > 100_000_000:
                 return target
-            note(f"direct attempt {attempt}: file too small, retrying")
+            note(f"direct attempt {attempt}: file too small "
+                 f"({direct_size} byte, expected > 100000000), retrying")
         except Exception as exc:  # noqa: BLE001
             note(f"direct attempt {attempt} failed: {exc}")
         time.sleep(5)

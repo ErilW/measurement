@@ -67,11 +67,16 @@ def _download_once(url, dest):
         url, headers={"User-Agent": "Mozilla/5.0 (SR engine downloader)"}
     )
     with urllib.request.urlopen(req, timeout=120) as resp, open(dest, "wb") as fh:
+        note(f"HTTP {resp.status} dari {url} "
+             f"(Content-Length: {resp.headers.get('Content-Length')})")
+        written = 0
         while True:
             chunk = resp.read(1 << 20)
             if not chunk:
                 break
             fh.write(chunk)
+            written += len(chunk)
+        note(f"unduhan selesai: {written} byte tertulis ke {dest}")
 
 
 def download(url, dest, min_bytes=1_000_000, tries=4):
@@ -80,11 +85,14 @@ def download(url, dest, min_bytes=1_000_000, tries=4):
         try:
             note(f"+ download {url} -> {dest}")
             _download_once(url, dest)
-            if os.path.getsize(dest) >= min_bytes:
+            size = os.path.getsize(dest)
+            if size >= min_bytes:
+                note(f"download OK: {dest} ({size} byte)")
                 return dest
-            note(f"download attempt {attempt}: file too small, retrying")
+            note(f"download attempt {attempt}: file too small "
+                 f"({size} byte < {min_bytes}), retrying")
         except Exception as exc:  # noqa: BLE001
-            note(f"download attempt {attempt} failed: {exc}")
+            note(f"download attempt {attempt} failed: {exc!r}")
         time.sleep(5)
     raise RuntimeError(f"could not download {url}")
 
