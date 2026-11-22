@@ -1318,9 +1318,25 @@ class LivePage(QWidget):
 
     def _on_grid_finished_all(self, all_runs: List[MeasurementRun], csv_path: str):
         self.last_grid_csv_path = csv_path
+        model_errors = list(
+            getattr(self.grid_worker, "model_errors", []) or []
+        )
         self._on_grid_cleanup()
-        self.lbl_grid_status.setText(f"✓ Completed {len(all_runs)} combinations. Saved to: {Path(csv_path).name}")
         self._refresh_history_filters()
+        if model_errors:
+            self.lbl_grid_status.setText(
+                f"⚠ Completed {len(all_runs)} combinations, "
+                f"{len(model_errors)} model(s) FAILED. Saved to: {Path(csv_path).name}"
+            )
+            QMessageBox.warning(
+                self, "Grid Search Finished (Some Models Failed)",
+                f"Completed {len(all_runs)} algorithm combinations, but "
+                f"{len(model_errors)} model(s) failed and were skipped:\n\n"
+                + "\n".join(model_errors)
+                + f"\n\nResults exported to:\n{csv_path}"
+            )
+            return
+        self.lbl_grid_status.setText(f"✓ Completed {len(all_runs)} combinations. Saved to: {Path(csv_path).name}")
         QMessageBox.information(
             self, "Grid Search Finished",
             f"✓ Successfully completed {len(all_runs)} algorithm combinations!\n\n"

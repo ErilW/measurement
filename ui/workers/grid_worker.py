@@ -70,6 +70,7 @@ class GridSearchWorker(QThread):
         self.sr = sr_controller
         self.storage = storage
         self._is_cancelled = False
+        self.model_errors: List[str] = []
 
     def cancel(self):
         """Request worker cancellation."""
@@ -145,7 +146,7 @@ class GridSearchWorker(QThread):
         total = len(self.sr_models) * len(self.methods)
         done = 0
         runs: List[MeasurementRun] = []
-        model_errors = []
+        model_errors = self.model_errors
 
         for model in self.sr_models:
             if self._is_cancelled:
@@ -243,7 +244,7 @@ class GridSearchWorker(QThread):
 
         csv_path = ""
         if runs:
-            csv_path = str(self._export_grid_summary_csv(runs))
+            csv_path = str(self._export_grid_summary_csv(runs, model_errors))
         if model_errors and not runs:
             self.error_occurred.emit(
                 "Semua model gagal:\n" + "\n".join(model_errors)
@@ -256,7 +257,8 @@ class GridSearchWorker(QThread):
         self.finished_all.emit(runs, csv_path)
 
     # ------------------------------------------------------------------
-    def _export_grid_summary_csv(self, runs: List[MeasurementRun]) -> Path:
+    def _export_grid_summary_csv(self, runs: List[MeasurementRun],
+                                 model_errors: List[str] = ()) -> Path:
         timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
         out_path = self.storage.results_dir / f"grid_search_{timestamp_str}.csv"
         with open(out_path, "w", newline="", encoding="utf-8") as fh:
@@ -281,4 +283,11 @@ class GridSearchWorker(QThread):
                         f"{h.nominal_mm:.3f}", f"{h.measured_mm:.3f}",
                         f"{h.delta_mm:+.3f}", h.status,
                     ])
+            if model_errors:
+                # Failed models are part of the record: a grid CSV must
+                # never look complete while models were skipped.
+                w.writerow([])
+                w.writerow(["failed_model", "error"])
+                for err in model_errors:
+                    w.writerow([err.split(":", 1)[0], err])
         return out_path

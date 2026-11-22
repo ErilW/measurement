@@ -55,10 +55,22 @@ def run_engine_batch(model, images, work_dir, log=None):
     if staging.exists():
         shutil.rmtree(staging)
     staging.mkdir(parents=True)
+    # Stage under real .png file names.  Callers key images by hole ID
+    # ("H01", ...), which carries no extension, and cv2.imwrite cannot
+    # pick an encoder without one (it raises, which used to kill every
+    # official model in grid batches while the "_prepare.png" dummy
+    # sailed through).  Keep the mapping so results come back under
+    # the caller's own keys.
+    staged = {}
     for name, img in images.items():
         if img is None or img.size == 0:
             raise ValueError(f"gambar kosong untuk '{name}'")
-        cv2.imwrite(str(staging / name), img)
+        fname = name if name.lower().endswith(
+            (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
+        ) else f"{name}.png"
+        staged[fname] = name
+        if not cv2.imwrite(str(staging / fname), img):
+            raise RuntimeError(f"gagal menulis file staging '{fname}'")
 
     assembled = _build.assemble(model)
     if model == "EDSR":
@@ -68,6 +80,12 @@ def run_engine_batch(model, images, work_dir, log=None):
         script_path.write_text(assembled, encoding="utf-8")
         script = str(script_path)
     out_dir = work_dir / "output"
+    # Drop stale outputs from earlier runs so a missing output can
+    # never be masked by an old file with the same name.
+    for fname in staged:
+        stale = out_dir / fname
+        if stale.exists():
+            stale.unlink()
 
     env = dict(os.environ)
     env["SR_WORK_DIR"] = str(work_dir)
@@ -104,8 +122,8 @@ def run_engine_batch(model, images, work_dir, log=None):
         )
 
     results = {}
-    for name in images:
-        p = out_dir / name
+    for fname, name in staged.items():
+        p = out_dir / fname
         if not p.exists():
             raise RuntimeError(
                 f"Engine SR {model} tidak menghasilkan keluaran untuk "
