@@ -1234,7 +1234,7 @@ class LivePage(QWidget):
 
         args = dict(
             sel_methods=sel_methods, sel_mods=sel_mods,
-            scale=scale, prof=prof, failed=[],
+            scale=scale, prof=prof,
         )
         from core.sr_inference import OFFICIAL_MODELS
         missing = [
@@ -1244,6 +1244,11 @@ class LivePage(QWidget):
         if missing:
             # Download the checked models' weights FIRST (visible in
             # the status line), then start the grid automatically.
+            # "failed" belongs only to this prepare chain (its
+            # _continue_pending_grid pops it before starting the
+            # worker); the direct call below must never carry it,
+            # because _start_grid_worker does not accept it.
+            args["failed"] = []
             self._pending_grid_args = args
             self.lbl_grid_status.setText(
                 f"Menyiapkan {len(missing)} model dulu: " + ", ".join(missing)
