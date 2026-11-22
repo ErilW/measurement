@@ -79,6 +79,7 @@ class LivePage(QWidget):
         self.chk_methods4: Dict[str, QCheckBox] = {}
         self._prepared_models = set()
         self._prepare_thread = None
+        self._pending_grid_args = None
         self.chk_models: Dict[str, QCheckBox] = {}
 
         self._init_ui()
@@ -698,34 +699,69 @@ class LivePage(QWidget):
         once (engine cache) in a background thread, so the first
         Inspect does not stall on the download. Failures are shown
         with the engine's own reason (e.g. a dead weights host)."""
+        self._start_prepare(self.combo_model.currentText())
+
+    def _start_prepare(self, name):
         from core.sr_inference import OFFICIAL_MODELS
-        name = self.combo_model.currentText()
         if name not in OFFICIAL_MODELS or name in self._prepared_models:
-            return
+            return False
         if self._prepare_thread is not None and self._prepare_thread.isRunning():
-            return
+            return False
         self.lbl_stats_summary.setText(
             f"Menyiapkan model {name}: mengunduh repo + bobot resmi "
             f"(sekali saja, sesudah ini dari cache)..."
+        )
+        self.lbl_grid_status.setText(
+            f"Menyiapkan model {name}: mengunduh repo + bobot resmi..."
         )
         thread = _PrepareModelThread(self.controller.sr, name, self)
         thread.done.connect(self._on_prepare_done)
         thread.failed.connect(self._on_prepare_failed)
         self._prepare_thread = thread
         thread.start()
+        return True
 
     def _on_prepare_done(self, name):
         self._prepared_models.add(name)
         self.lbl_stats_summary.setText(f"Model {name} siap dipakai (bobot sudah di cache).")
+        self._continue_pending_grid()
 
     def _on_prepare_failed(self, name, err):
         self.lbl_stats_summary.setText(f"Model {name} GAGAL disiapkan. Lihat dialog.")
+        if self._pending_grid_args is not None:
+            self._pending_grid_args = None
+            self.btn_run_grid.setEnabled(True)
+            self.btn_cancel_grid.setEnabled(False)
+            self.progress_bar.setVisible(False)
+            self.lbl_grid_status.setText(
+                f"Grid dibatalkan: model {name} gagal disiapkan."
+            )
         QMessageBox.warning(
             self, "Model Tidak Bisa Disiapkan",
             f"Model {name} gagal diunduh/disiapkan:\n\n{err[-1500:]}\n\n"
             "Model ini tidak akan jalan sampai penyebabnya beres. "
             "Pilih RAW/Bicubic atau model lain untuk tetap mengukur.",
         )
+
+    def _continue_pending_grid(self):
+        """After a prepare finishes, prepare the next missing grid
+        model or start the pending grid run."""
+        if self._pending_grid_args is None:
+            return
+        from core.sr_inference import OFFICIAL_MODELS
+        missing = [
+            m for m in self._pending_grid_args["sel_mods"]
+            if m in OFFICIAL_MODELS and m not in self._prepared_models
+        ]
+        if missing:
+            if not self._start_prepare(missing[0]):
+                # a prepare is already running; its done handler
+                # will call back into this method
+                return
+            return
+        args = self._pending_grid_args
+        self._pending_grid_args = None
+        self._start_grid_worker(**args)
 
     def _update_live_telemetry_bar(self):
         if self.current_registration:
@@ -1164,6 +1200,28 @@ class LivePage(QWidget):
         self.table_grid_matrix.setRowCount(0)
         self.grid_runs_history.clear()
 
+        args = dict(
+            sel_methods=sel_methods, sel_mods=sel_mods,
+            scale=scale, prof=prof,
+        )
+        from core.sr_inference import OFFICIAL_MODELS
+        missing = [
+            m for m in sel_mods
+            if m in OFFICIAL_MODELS and m not in self._prepared_models
+        ]
+        if missing:
+            # Download the checked models' weights FIRST (visible in
+            # the status line), then start the grid automatically.
+            self._pending_grid_args = args
+            self.lbl_grid_status.setText(
+                f"Menyiapkan {len(missing)} model dulu: " + ", ".join(missing)
+            )
+            if not self._start_prepare(missing[0]):
+                self._continue_pending_grid()
+            return
+        self._start_grid_worker(**args)
+
+    def _start_grid_worker(self, sel_methods, sel_mods, scale, prof):
         self.grid_worker = GridSearchWorker(
             frame=self.latest_frame.copy(),
             registration=self.current_registration,
@@ -1373,6 +1431,7 @@ class LivePage(QWidget):
         QMessageBox.information(self, "Export Complete", f"✓ Exported {len(runs_to_export)} runs to:\n{out_path}")
 
     def on_activated(self):
+        self._maybe_prepare_model()
         self._refresh_models_list()
         self._refresh_calibration_profiles()
         self._refresh_history_filters()
