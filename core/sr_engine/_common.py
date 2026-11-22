@@ -80,7 +80,16 @@ def _download_once(url, dest):
 
 
 def download(url, dest, min_bytes=1_000_000, tries=4):
-    """Download a file with retries and a size sanity check."""
+    """Download a file with retries and a size sanity check.
+
+    An existing file that already passes the size check is reused:
+    when the weights are already in the work dir the engine must run
+    straight away, not re-download tens of MB on every run.
+    """
+    if os.path.exists(dest) and os.path.getsize(dest) >= min_bytes:
+        note(f"sudah ada, unduhan dilewati: {dest} "
+             f"({os.path.getsize(dest)} byte)")
+        return dest
     for attempt in range(1, tries + 1):
         try:
             note(f"+ download {url} -> {dest}")
@@ -99,6 +108,10 @@ def download(url, dest, min_bytes=1_000_000, tries=4):
 
 def download_gdrive(file_id, dest, min_bytes=1_000_000):
     """Download a public Google Drive file by id (via gdown)."""
+    if os.path.exists(dest) and os.path.getsize(dest) >= min_bytes:
+        note(f"sudah ada, unduhan dilewati: {dest} "
+             f"({os.path.getsize(dest)} byte)")
+        return dest
     try:
         import gdown  # noqa: F401
     except ImportError:
