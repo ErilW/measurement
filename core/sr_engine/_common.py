@@ -54,11 +54,32 @@ def list_crops():
     return sorted(glob.glob(os.path.join(root, "**", "*.png"), recursive=True))
 
 
+def _download_once(url, dest):
+    """Stream a URL to dest with urllib only.
+
+    The previous implementation shelled out to wget, which does not
+    exist on Windows (the PATH shim is a .bat that CreateProcess
+    cannot launch), so every official-weights download failed there
+    with WinError 2 before any network traffic happened.
+    """
+    import urllib.request
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "Mozilla/5.0 (SR engine downloader)"}
+    )
+    with urllib.request.urlopen(req, timeout=120) as resp, open(dest, "wb") as fh:
+        while True:
+            chunk = resp.read(1 << 20)
+            if not chunk:
+                break
+            fh.write(chunk)
+
+
 def download(url, dest, min_bytes=1_000_000, tries=4):
     """Download a file with retries and a size sanity check."""
     for attempt in range(1, tries + 1):
         try:
-            shell(["wget", "-q", "-O", dest, url])
+            note(f"+ download {url} -> {dest}")
+            _download_once(url, dest)
             if os.path.getsize(dest) >= min_bytes:
                 return dest
             note(f"download attempt {attempt}: file too small, retrying")

@@ -727,15 +727,17 @@ class LivePage(QWidget):
         self._continue_pending_grid()
 
     def _on_prepare_failed(self, name, err):
-        self.lbl_stats_summary.setText(f"Model {name} GAGAL disiapkan. Lihat dialog.")
+        self.lbl_stats_summary.setText(f"Model {name} GAGAL disiapkan.")
         if self._pending_grid_args is not None:
-            self._pending_grid_args = None
-            self.btn_run_grid.setEnabled(True)
-            self.btn_cancel_grid.setEnabled(False)
-            self.progress_bar.setVisible(False)
+            # Grid mode: one dead model must not kill the whole
+            # matrix. Skip it, note it, and keep preparing the rest;
+            # the grid then runs with the models that did prepare.
+            self._pending_grid_args["failed"].append((name, err))
             self.lbl_grid_status.setText(
-                f"Grid dibatalkan: model {name} gagal disiapkan."
+                f"Model {name} gagal disiapkan, dilewati. Lanjut model berikutnya..."
             )
+            self._continue_pending_grid()
+            return
         QMessageBox.warning(
             self, "Model Tidak Bisa Disiapkan",
             f"Model {name} gagal diunduh/disiapkan:\n\n{err[-1500:]}\n\n"
@@ -749,9 +751,11 @@ class LivePage(QWidget):
         if self._pending_grid_args is None:
             return
         from core.sr_inference import OFFICIAL_MODELS
+        failed_names = {n for n, _e in self._pending_grid_args["failed"]}
         missing = [
             m for m in self._pending_grid_args["sel_mods"]
             if m in OFFICIAL_MODELS and m not in self._prepared_models
+            and m not in failed_names
         ]
         if missing:
             if not self._start_prepare(missing[0]):
@@ -761,7 +765,31 @@ class LivePage(QWidget):
             return
         args = self._pending_grid_args
         self._pending_grid_args = None
+        failed = args.pop("failed")
+        usable = [m for m in args["sel_mods"] if m not in failed_names]
+        if not usable:
+            self.btn_run_grid.setEnabled(True)
+            self.btn_cancel_grid.setEnabled(False)
+            self.progress_bar.setVisible(False)
+            detail = "\n\n".join(
+                f"{n}:\n{e[-600:]}" for n, e in failed
+            )
+            self.lbl_grid_status.setText(
+                "Grid dibatalkan: semua model gagal disiapkan."
+            )
+            QMessageBox.warning(
+                self, "Semua Model Gagal Disiapkan",
+                "Tidak ada model yang berhasil disiapkan, grid dibatalkan.\n\n"
+                + detail,
+            )
+            return
+        args["sel_mods"] = usable
         self._start_grid_worker(**args)
+        if failed:
+            skipped = ", ".join(n for n, _e in failed)
+            self.lbl_grid_status.setText(
+                f"Grid jalan tanpa: {skipped} (gagal disiapkan, dilewati)."
+            )
 
     def _update_live_telemetry_bar(self):
         if self.current_registration:
@@ -1202,7 +1230,7 @@ class LivePage(QWidget):
 
         args = dict(
             sel_methods=sel_methods, sel_mods=sel_mods,
-            scale=scale, prof=prof,
+            scale=scale, prof=prof, failed=[],
         )
         from core.sr_inference import OFFICIAL_MODELS
         missing = [

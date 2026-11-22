@@ -59,6 +59,22 @@ def list_crops():
     return sorted(glob.glob(os.path.join(root, "**", "*.png"), recursive=True))
 
 
+def _download_once(url, dest):
+    """Stream a URL to dest with urllib only (no wget: it does not
+    exist on Windows, which made every attempt fail with WinError 2
+    before any network traffic happened)."""
+    import urllib.request
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "Mozilla/5.0 (SR engine downloader)"}
+    )
+    with urllib.request.urlopen(req, timeout=300) as resp, open(dest, "wb") as fh:
+        while True:
+            chunk = resp.read(1 << 20)
+            if not chunk:
+                break
+            fh.write(chunk)
+
+
 def fetch_weights():
     """Return the local path of EDSR_x4.pt, downloading it if needed."""
     target = os.path.join(WORKDIR, "EDSR_x4.pt")
@@ -67,7 +83,7 @@ def fetch_weights():
     tar_path = os.path.join(WORKDIR, "model_pytorch.tar")
     for attempt in range(1, 5):
         try:
-            shell(["wget", "-q", "-O", tar_path, WEIGHTS_TAR_URL])
+            _download_once(WEIGHTS_TAR_URL, tar_path)
             if os.path.getsize(tar_path) > 400_000_000:
                 with tarfile.open(tar_path) as tar:
                     for member in tar.getmembers():
@@ -84,7 +100,7 @@ def fetch_weights():
     note("falling back to the direct official weights file")
     for attempt in range(1, 5):
         try:
-            shell(["wget", "-q", "-O", target, WEIGHTS_DIRECT_URL])
+            _download_once(WEIGHTS_DIRECT_URL, target)
             if os.path.getsize(target) > 100_000_000:
                 return target
             note(f"direct attempt {attempt}: file too small, retrying")
