@@ -271,7 +271,7 @@ class LivePage(QWidget):
         chk_layout.setSpacing(8)
 
         # --- Checklist 1: Stage-4 battery methods ---
-        grp_bin = QGroupBox("1. Metode Tahap 4 (Baterai Pengukuran Misi)")
+        grp_bin = QGroupBox("1. Metode Tahap 4")
         grp_bin.setStyleSheet("font-weight:700;color:#0F172A;font-size:8.5pt;")
         l_bin = QVBoxLayout(grp_bin)
         l_bin.setSpacing(2)

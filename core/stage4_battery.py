@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Baterai pengukuran Tahap 4 (9 metode), disalin MEKANIS dari
+"""Kumpulan metode pengukuran Tahap 4 (9 metode), disalin MEKANIS dari
 stage4_battery.py misi grid penuh (hr_test_20261119/mission_fullgrid),
 yang sendiri disalin mekanis dari run_stage4_search.py. Isi fungsi
 tidak diubah; di bawah hanya ditambah daftar metode + satu wrapper
