@@ -153,24 +153,10 @@ class CalibrationPage(QWidget):
         right.addWidget(self.lbl_views)
 
         # Actions
-        self.btn_simple = QPushButton("⚖ Kalibrasi Simple (Skala dari Views)")
+        self.btn_simple = QPushButton("⚖ Kalibrasi")
         self.btn_simple.setObjectName("primary")
         self.btn_simple.clicked.connect(self.run_simple_scale)
         right.addWidget(self.btn_simple)
-
-        self.btn_intrinsic = QPushButton("⚡ Calibrate Intrinsics (K, D)")
-        self.btn_intrinsic.setObjectName("secondary")
-        self.btn_intrinsic.clicked.connect(self.run_intrinsics)
-        right.addWidget(self.btn_intrinsic)
-
-        self.btn_planar = QPushButton("📐 Compute Planar Homography (H)")
-        self.btn_planar.setObjectName("secondary")
-        self.btn_planar.clicked.connect(self.run_planar)
-        right.addWidget(self.btn_planar)
-
-        self.chk_undistort = QCheckBox("Show Undistorted Live Stream")
-        self.chk_undistort.toggled.connect(self._on_toggle_undistort)
-        right.addWidget(self.chk_undistort)
 
         row_ruler = QHBoxLayout()
         self.lbl_ruler = QLabel("Ruler: klik 2 titik di gambar (pakai skala profil).")
@@ -212,11 +198,12 @@ class CalibrationPage(QWidget):
         if p is None:
             self.lbl_profile_banner.setText("No active calibration profile")
             return
-        has_k = "K:✓" if p.camera_matrix is not None else "K:✗"
-        has_h = "H:✓" if p.H is not None else "H:✗"
-        scale = f" | Scale: {p.scale_mm_per_px:.4f} mm/px" if p.scale_mm_per_px > 0 else ""
+        if p.scale_mm_per_px > 0:
+            scale = f" | {p.scale_mm_per_px:.4f} mm/px | {1.0 / p.scale_mm_per_px:.2f} px/mm"
+        else:
+            scale = " | Belum ada skala"
         self.lbl_profile_banner.setText(
-            f"Active: {p.height_label} @ {p.resolution_w}x{p.resolution_h} [{has_k}, {has_h}]{scale}"
+            f"Active: {p.height_label} @ {p.resolution_w}×{p.resolution_h}{scale}"
         )
 
     def _set_results(self, rows: list[tuple[str, str]]):
@@ -254,20 +241,29 @@ class CalibrationPage(QWidget):
             cur_h = int(self.controller.camera_config.get("resolution_h", 2160))
         self.lbl_cur_res.setText(f"{cur_w}×{cur_h}")
         current_height = self.edit_height.text().strip() or "25cm"
+        active_id = self.controller.active_profile.profile_id if self.controller.active_profile else None
         match_idx = -1
+        active_idx = -1
         for i, p in enumerate(profiles):
-            has_k = "K:✓" if p.camera_matrix is not None else "K:✗"
-            has_h = "H:✓" if p.H is not None else "H:✗"
-            scale_str = f"{p.scale_mm_per_px:.4f}mm/px" if p.scale_mm_per_px > 0 else ""
-            label = f"{p.height_label} @ {p.resolution_w}x{p.resolution_h} ({has_k}, {has_h}) {scale_str}".strip()
+            if p.scale_mm_per_px > 0:
+                scale_str = f"({p.scale_mm_per_px:.4f} mm/px | {1.0 / p.scale_mm_per_px:.2f} px/mm)"
+            else:
+                scale_str = "(belum ada skala)"
+            label = f"{p.height_label} @ {p.resolution_w}×{p.resolution_h} {scale_str}".strip()
             self.combo_profiles.addItem(label, p.profile_id)
+            if active_id and p.profile_id == active_id:
+                active_idx = i
             if (p.height_label == current_height and p.resolution_w == cur_w
                     and p.resolution_h == cur_h and match_idx == -1):
                 match_idx = i
         self.combo_profiles.addItem("+ Create New Profile", "NEW")
-        if match_idx >= 0:
-            self.combo_profiles.setCurrentIndex(match_idx)
-            self._load_profile_into_ui(profiles[match_idx])
+        pick_idx = active_idx if active_idx >= 0 else match_idx
+        if pick_idx >= 0:
+            self.combo_profiles.setCurrentIndex(pick_idx)
+            self._load_profile_into_ui(profiles[pick_idx])
+        elif profiles:
+            self.combo_profiles.setCurrentIndex(0)
+            self._load_profile_into_ui(profiles[0])
         else:
             self.combo_profiles.setCurrentIndex(self.combo_profiles.count() - 1)
             self._create_new_profile()
@@ -292,14 +288,9 @@ class CalibrationPage(QWidget):
         self._update_banner(p)
         rows = []
         if p.scale_mm_per_px > 0:
-            rows.append(("Scale", f"{p.scale_mm_per_px:.5f} mm/px ({1.0 / p.scale_mm_per_px:.3f} px/mm)"))
-        if p.camera_matrix is not None:
-            rows.append(("Intrinsics", f"K, D ada (RMS {p.intrinsic_rms:.4f} px)" if p.intrinsic_rms else "K, D ada"))
-        if p.H is not None:
-            rows.append(("Planar H", "ada"))
+            rows.append(("Scale", f"{p.scale_mm_per_px:.5f} mm/px | {1.0 / p.scale_mm_per_px:.3f} px/mm"))
         self._set_results(rows)
         self.lbl_status.setText(f"Profil '{p.height_label}' dimuat.")
-        self.chk_undistort.setEnabled(p.camera_matrix is not None)
 
     def _create_new_profile(self):
         src = self._displayed()
@@ -328,6 +319,7 @@ class CalibrationPage(QWidget):
             return
         p.height_label = self.edit_height.text().strip() or p.height_label
         path = self.controller.calibration.save_profile(p)
+        self.controller.calibrations_list_changed.emit()
         QMessageBox.information(self, "Profile Saved", f"✓ Saved calibration profile '{p.height_label}' to:\n{path.name}")
         self.refresh_profiles_list()
 
@@ -338,6 +330,7 @@ class CalibrationPage(QWidget):
         reply = QMessageBox.question(self, "Delete Profile", f"Delete profile {p.height_label}?", QMessageBox.Yes | QMessageBox.No)
         if reply == QMessageBox.Yes:
             self.controller.calibration.delete_profile(p.profile_id)
+            self.controller.calibrations_list_changed.emit()
             self.refresh_profiles_list()
 
     # ── image sources ─────────────────────────────────────────────
@@ -443,11 +436,13 @@ class CalibrationPage(QWidget):
         p = self._ensure_profile(self.views[0])
         p.scale_mm_per_px = pooled
         path = self.controller.calibration.save_profile(p)
+        self.controller.set_active_profile(p)
+        self.controller.calibrations_list_changed.emit()
         self._update_banner(p)
-        rows.append(("Skala gabungan", f"{pooled:.5f} mm/px (median {len(normalised)} view @ {ref_w}x{ref_h})"))
+        rows.append(("Skala gabungan", f"{pooled:.5f} mm/px | {1.0 / pooled:.3f} px/mm (median {len(normalised)} view @ {ref_w}x{ref_h})"))
         self._set_results(rows)
         self.lbl_status.setText(
-            f"✓ Skala gabungan {pooled:.5f} mm/px dari {len(normalised)} view "
+            f"✓ Skala: {pooled:.5f} mm/px | {1.0 / pooled:.3f} px/mm dari {len(normalised)} view "
             f"(dinormalkan ke {ref_w}x{ref_h}), disimpan ke profil '{p.height_label}' ({path.name})."
         )
 

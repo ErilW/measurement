@@ -144,3 +144,6 @@ class MainWindow3(QMainWindow):
     def closeEvent(self, event) -> None:  # noqa: N802
         self.controller.shutdown()
         super().closeEvent(event)
+
+
+

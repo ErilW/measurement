@@ -29,6 +29,7 @@ class ImageTreePanel(QWidget):
 
     image_picked = Signal(str)
     camera_mode_requested = Signal()
+    folder_loaded = Signal(str)
 
     def __init__(self, parent: QWidget | None = None, show_camera_button: bool = True) -> None:
         super().__init__(parent)
@@ -67,6 +68,11 @@ class ImageTreePanel(QWidget):
         folder = QFileDialog.getExistingDirectory(self, "Pilih Folder Gambar")
         if not folder:
             return
+        self.load_folder(folder)
+
+    def load_folder(self, folder: str) -> None:
+        if not folder or not os.path.isdir(folder):
+            return
         self.folder_path = folder
         self.tree.clear()
         root_item = QTreeWidgetItem(self.tree, [os.path.basename(folder) or folder])
@@ -84,6 +90,7 @@ class ImageTreePanel(QWidget):
                     count += 1
         self.tree.expandAll()
         self.lbl_status.setText(f"{count} gambar di folder. Klik satu gambar untuk menampilkannya.")
+        self.folder_loaded.emit(folder)
 
     def _on_item_clicked(self, item: QTreeWidgetItem, _column: int) -> None:
         path = item.data(0, Qt.UserRole)

@@ -30,6 +30,7 @@ class RegisterPage(QWidget):
         super().__init__()
         self.controller = controller
         self.latest_frame = None
+        self.use_file_image = False
         self.reference = None
         self.plate_contour = None
         self.candidates = []
@@ -83,17 +84,30 @@ class RegisterPage(QWidget):
         title.setObjectName("section")
         right.addWidget(title)
 
-        # Plate identifier
-        right.addWidget(QLabel("Plate Name / Batch Identifier:"))
+        # Plate identifier & Plate-level tolerance
+        row_pid = QHBoxLayout()
+        row_pid.addWidget(QLabel("Plate Name:"))
         self.plate_name_edit = QLineEdit()
         self.plate_name_edit.setPlaceholderText("e.g. Master_Plate_01")
         self.plate_name_edit.setText("PLATE_01")
-        right.addWidget(self.plate_name_edit)
+        row_pid.addWidget(self.plate_name_edit, 1)
+
+        row_pid.addWidget(QLabel("Tol (±):"))
+        self.plate_tol_edit = QDoubleSpinBox()
+        self.plate_tol_edit.setRange(0.0, 5.0)
+        self.plate_tol_edit.setDecimals(3)
+        self.plate_tol_edit.setSingleStep(0.01)
+        self.plate_tol_edit.setSpecialValueText("Default")
+        self.plate_tol_edit.setSuffix(" mm")
+        self.plate_tol_edit.setValue(0.0)
+        self.plate_tol_edit.setToolTip("0.000 = pakai Default (Preferences); isi nilai > 0 untuk toleransi khusus plate ini")
+        row_pid.addWidget(self.plate_tol_edit)
+        right.addLayout(row_pid)
 
         # Blob Detection Parameters
-        opt_box = QFrame()
-        opt_box.setStyleSheet("background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;padding:8px;")
-        opt_layout = QVBoxLayout(opt_box)
+        self.opt_box = QFrame()
+        self.opt_box.setStyleSheet("background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;padding:8px;")
+        opt_layout = QVBoxLayout(self.opt_box)
         opt_layout.setSpacing(6)
 
         lbl_params = QLabel("Detection Parameters:")
@@ -132,15 +146,15 @@ class RegisterPage(QWidget):
         row_area.addWidget(self.spin_max_area)
         opt_layout.addLayout(row_area)
 
-        right.addWidget(opt_box)
+        right.addWidget(self.opt_box)
 
         # Detected Blobs Table
         lbl_tbl = QLabel("Detected Holes / Workpiece Features:")
         lbl_tbl.setStyleSheet("font-weight:700;font-size:9pt;color:#334155;")
         right.addWidget(lbl_tbl)
 
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["ID", "Name", "Target/Nominal mm", "Center (X, Y)", "Diameter px"])
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["ID", "Name", "Nominal mm", "Tol (± mm)", "Center (X, Y)", "Diameter px"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -167,6 +181,17 @@ class RegisterPage(QWidget):
         self.nominal_edit.setValue(10.0)
         self.nominal_edit.setSuffix(" mm")
         row_name.addWidget(self.nominal_edit)
+
+        row_name.addWidget(QLabel("Tol:"))
+        self.hole_tol_edit = QDoubleSpinBox()
+        self.hole_tol_edit.setRange(0.0, 5.0)
+        self.hole_tol_edit.setDecimals(3)
+        self.hole_tol_edit.setSingleStep(0.01)
+        self.hole_tol_edit.setSpecialValueText("Default")
+        self.hole_tol_edit.setSuffix(" mm")
+        self.hole_tol_edit.setValue(0.0)
+        self.hole_tol_edit.setToolTip("0.000 = ikut toleransi Plate/Default; isi nilai > 0 untuk toleransi khusus lubang ini")
+        row_name.addWidget(self.hole_tol_edit)
 
         btn_assign = QPushButton("Update")
         btn_assign.setObjectName("secondary")
@@ -204,17 +229,19 @@ class RegisterPage(QWidget):
 
         # Frame listener
         controller.frame_ready.connect(self._on_frame)
+        controller.ui_mode_changed.connect(self._apply_ui_mode)
+        self._apply_ui_mode(controller.ui_mode)
+
+    def _apply_ui_mode(self, mode: str):
+        self.opt_box.setVisible(mode == "research")
 
     def _on_frame(self, frame, timestamp):
         self.latest_frame = frame.copy()
-        if self.isVisible() and self.reference is None:
+        if not self.use_file_image and self.isVisible() and self.reference is None:
             self.camera.set_frame(frame)
 
-    def capture(self):
-        if self.latest_frame is None:
-            QMessageBox.warning(self, "No Camera Frame", "Start the camera first.")
-            return
-        self.reference = self.latest_frame.copy()
+    def _set_reference_image(self, image: np.ndarray, status_text: str):
+        self.reference = image
         self.plate_contour = None
         self.candidates = []
         self.selected_index = -1
@@ -223,9 +250,17 @@ class RegisterPage(QWidget):
         self.canonical_size = None
         self.source_orientation_deg = None
         self.table.setRowCount(0)
-        self.camera.set_frame(self.reference)
-        h, w = self.reference.shape[:2]
-        self.info_lbl.setText(f"✓ Captured reference frame ({w}×{h} px). Click 'Detect Blobs'.")
+        self.camera.set_frame(image)
+        self.info_lbl.setText(status_text)
+
+    def capture(self):
+        if self.latest_frame is None:
+            QMessageBox.warning(self, "No Camera Frame", "Start the camera first.")
+            return
+        self.use_file_image = False
+        frame = self.latest_frame.copy()
+        h, w = frame.shape[:2]
+        self._set_reference_image(frame, f"✓ Captured reference frame ({w}×{h} px). Click 'Detect Blobs'.")
 
     def load(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -237,35 +272,27 @@ class RegisterPage(QWidget):
         if image is None:
             QMessageBox.warning(self, "Image Error", "Cannot read image file.")
             return
-        self.reference = image
-        self.plate_contour = None
-        self.candidates = []
-        self.selected_index = -1
-        self.source_reference = None
-        self.is_canonical = False
-        self.canonical_size = None
-        self.source_orientation_deg = None
-        self.table.setRowCount(0)
-        self.camera.set_frame(image)
+        self.use_file_image = True
         h, w = image.shape[:2]
-        self.info_lbl.setText(f"✓ Loaded {Path(path).name} ({w}×{h} px). Click 'Detect Blobs'.")
+        self._set_reference_image(image, f"✓ Loaded {Path(path).name} ({w}×{h} px). Click 'Detect Blobs'.")
 
     def accept_tree_image(self, image, path: str):
-        self.reference = image
-        self.plate_contour = None
-        self.candidates = []
-        self.selected_index = -1
-        self.source_reference = None
-        self.is_canonical = False
-        self.canonical_size = None
-        self.source_orientation_deg = None
-        self.table.setRowCount(0)
-        self.camera.set_frame(image)
+        self.use_file_image = True
         h, w = image.shape[:2]
-        self.info_lbl.setText(f"✓ Loaded {Path(path).name} ({w}×{h} px). Click 'Detect Blobs'.")
+        self._set_reference_image(image, f"✓ Loaded {Path(path).name} ({w}×{h} px). Click 'Detect Blobs'.")
         panel = getattr(self.controller, "image_panel", None)
         if panel is not None:
             panel.set_status(f"Sumber: file {Path(path).name} ({w}x{h})")
+
+    def accept_camera_mode(self):
+        self.use_file_image = False
+        self.reference = None
+        panel = getattr(self.controller, "image_panel", None)
+        if panel is not None:
+            panel.set_status("Sumber: kamera")
+        if self.latest_frame is not None:
+            self.camera.set_frame(self.latest_frame)
+            self.info_lbl.setText("Mode kamera aktif. Klik 'Capture Reference' untuk mengambil gambar.")
 
     def _find_plate_roi(self, gray: np.ndarray):
         return find_plate_roi(gray)
@@ -394,14 +421,17 @@ class RegisterPage(QWidget):
             hid = item.get("hole_id", f"H{index+1:02d}")
             name = item.get("name", hid)
             nom = item.get("nominal_mm", 10.0)
+            htol = item.get("tolerance_mm")
+            tol_str = f"{htol:.3f}" if (htol is not None and htol > 0) else "Default"
             cx, cy = item["center"]
             size = item["size"]
 
             self.table.setItem(index, 0, QTableWidgetItem(hid))
             self.table.setItem(index, 1, QTableWidgetItem(name))
             self.table.setItem(index, 2, QTableWidgetItem(f"{nom:.3f}"))
-            self.table.setItem(index, 3, QTableWidgetItem(f"({cx:.1f}, {cy:.1f})"))
-            self.table.setItem(index, 4, QTableWidgetItem(f"{size:.1f}"))
+            self.table.setItem(index, 3, QTableWidgetItem(tol_str))
+            self.table.setItem(index, 4, QTableWidgetItem(f"({cx:.1f}, {cy:.1f})"))
+            self.table.setItem(index, 5, QTableWidgetItem(f"{size:.1f}"))
         self.table.blockSignals(False)
 
     def _update_overlay(self):
@@ -472,6 +502,7 @@ class RegisterPage(QWidget):
             cand = self.candidates[best_idx]
             self.name_edit.setText(cand.get("name", cand.get("hole_id")))
             self.nominal_edit.setValue(cand.get("nominal_mm", 10.0))
+            self.hole_tol_edit.setValue(float(cand.get("tolerance_mm") or 0.0))
             self._update_overlay()
             self.info_lbl.setText(f"Selected: {cand.get('name')} at ({cand['center'][0]:.1f}, {cand['center'][1]:.1f}) px.")
 
@@ -484,6 +515,7 @@ class RegisterPage(QWidget):
                 cand = self.candidates[row]
                 self.name_edit.setText(cand.get("name", cand.get("hole_id")))
                 self.nominal_edit.setValue(cand.get("nominal_mm", 10.0))
+                self.hole_tol_edit.setValue(float(cand.get("tolerance_mm") or 0.0))
                 self._update_overlay()
 
     def assign(self):
@@ -495,12 +527,19 @@ class RegisterPage(QWidget):
             QMessageBox.warning(self, "Name Required", "Enter a name for the selected hole.")
             return
         nom = self.nominal_edit.value()
+        htol = self.hole_tol_edit.value()
         self.candidates[self.selected_index]["name"] = name
         self.candidates[self.selected_index]["nominal_mm"] = nom
+        if htol > 0:
+            self.candidates[self.selected_index]["tolerance_mm"] = round(float(htol), 4)
+        else:
+            self.candidates[self.selected_index].pop("tolerance_mm", None)
         self.table.setItem(self.selected_index, 1, QTableWidgetItem(name))
         self.table.setItem(self.selected_index, 2, QTableWidgetItem(f"{nom:.3f}"))
+        self.table.setItem(self.selected_index, 3, QTableWidgetItem(f"{htol:.3f}" if htol > 0 else "Default"))
         self._update_overlay()
-        self.info_lbl.setText(f"✓ Updated hole: '{name}', nominal {nom:.3f} mm.")
+        tol_info = f", tol ±{htol:.3f} mm" if htol > 0 else ", tol Default"
+        self.info_lbl.setText(f"✓ Updated hole: '{name}', nominal {nom:.3f} mm{tol_info}.")
 
     def delete_selected(self):
         if self.selected_index < 0 or self.selected_index >= len(self.candidates):
@@ -538,7 +577,7 @@ class RegisterPage(QWidget):
                 step = max(1, len(pts) // 150)
                 cnt_pts = pts[::step]
 
-            serializable_holes.append({
+            hole_entry = {
                 "hole_id": cand["hole_id"],
                 "name": cand.get("name", cand["hole_id"]),
                 "nominal_mm": cand.get("nominal_mm", 10.0),
@@ -547,7 +586,10 @@ class RegisterPage(QWidget):
                 "radius": cand["radius"],
                 "area": cand["area"],
                 "contour_polygon": cnt_pts,
-            })
+            }
+            if cand.get("tolerance_mm") and float(cand["tolerance_mm"]) > 0:
+                hole_entry["tolerance_mm"] = float(cand["tolerance_mm"])
+            serializable_holes.append(hole_entry)
 
         plate_contour_pts = []
         if self.is_canonical and self.canonical_size is not None:
@@ -580,8 +622,13 @@ class RegisterPage(QWidget):
             "created_at": datetime.now().isoformat(),
         }
 
+        if self.plate_tol_edit.value() > 0:
+            payload["tolerance_mm"] = round(float(self.plate_tol_edit.value()), 4)
+
         target = folder / "registration.json"
-        target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        target.write_text(self.controller.format_registration_json(payload), encoding="utf-8")
+
+        self.controller.set_active_registration(payload, target)
 
         msg = f"✓ Saved registration '{plate_name}' ({len(self.candidates)} holes) to:\n{target}"
         self.info_lbl.setText(msg)

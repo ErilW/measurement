@@ -7,6 +7,7 @@ import cv2
 from datetime import datetime
 from pathlib import Path
 from PySide6.QtCore import QTimer, Qt
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QStackedWidget, QComboBox,
@@ -18,6 +19,8 @@ from ui.pages.register_page import RegisterPage
 from ui.pages.calibration_page import CalibrationPage
 from ui.pages.camera_page import CameraPage
 from ui.widgets.image_tree_panel import ImageTreePanel
+from ui.widgets.user_sidebar_panel import UserSidebarPanel
+from ui.widgets.inspection_settings_dialog import InspectionSettingsDialog
 from core.image_io import load_image
 
 
@@ -53,10 +56,10 @@ class MainWindow(QMainWindow):
         brand = QLabel("HOLE METROLOGY")
         brand.setObjectName("section")
         brand.setStyleSheet("font-size: 15pt; font-weight: 800; letter-spacing: -0.5px;")
-        subtitle = QLabel("High-Precision Optical Dimensional Metrology & Super-Resolution")
-        subtitle.setObjectName("muted")
+        self.subtitle = QLabel("Optical Hole Quality Inspection")
+        self.subtitle.setObjectName("muted")
         titles.addWidget(brand)
-        titles.addWidget(subtitle)
+        titles.addWidget(self.subtitle)
         header.addLayout(titles)
         header.addStretch(1)
 
@@ -100,6 +103,23 @@ class MainWindow(QMainWindow):
         self.lbl_status.setObjectName("badge_off")
         header.addWidget(self.lbl_status)
 
+        # Settings popup button (SR Model + Edge Fitting / MIC Family)
+        self.btn_settings = QPushButton("⚙ Settings")
+        self.btn_settings.setObjectName("secondary")
+        self.btn_settings.setToolTip("Pilih Model Super-Resolution, Metode Tepi/MIC, dan Toleransi")
+        self.btn_settings.clicked.connect(self._open_inspection_settings)
+        header.addWidget(self.btn_settings)
+
+        # User Mode <-> Research Mode toggle (shortcut: Ctrl+Shift+R)
+        self.btn_mode_toggle = QPushButton("👤 User Mode")
+        self.btn_mode_toggle.setObjectName("secondary")
+        self.btn_mode_toggle.setToolTip("Switch between User Mode and Research Mode (Ctrl+Shift+R)")
+        self.btn_mode_toggle.clicked.connect(self.controller.toggle_ui_mode)
+        header.addWidget(self.btn_mode_toggle)
+
+        self.shortcut_mode = QShortcut(QKeySequence("Ctrl+Shift+R"), self)
+        self.shortcut_mode.activated.connect(self.controller.toggle_ui_mode)
+
         layout.addLayout(header)
 
         # ── Navigation bar (4 Dedicated Pages) ───────────────────
@@ -122,14 +142,30 @@ class MainWindow(QMainWindow):
         nav.addStretch(1)
         layout.addLayout(nav)
 
-        # ── ONE shared folder image tree for all pages ───────────
-        # A single module/instance: load a folder once, click an
-        # image, and it goes to whichever page is currently open.
+        # ── Left sidebar stack: User Mode (split cards) vs Research Mode (folder tree) ──
+        self.left_stack = QStackedWidget()
+        self.left_stack.setFixedWidth(250)
+
+        self.user_sidebar = UserSidebarPanel(self)
+        self.user_sidebar.plate_selected.connect(self._on_sidebar_plate_selected)
+        self.user_sidebar.calibration_selected.connect(self._on_sidebar_calib_selected)
+        self.left_stack.addWidget(self.user_sidebar)
+
         self.image_panel = ImageTreePanel(self, show_camera_button=True)
-        self.image_panel.setFixedWidth(240)
         controller.image_panel = self.image_panel
         self.image_panel.image_picked.connect(self._dispatch_tree_image)
         self.image_panel.camera_mode_requested.connect(self._dispatch_camera_mode)
+        self.image_panel.folder_loaded.connect(
+            lambda folder: self.controller.save_session_state(last_image_folder=folder)
+        )
+        self.left_stack.addWidget(self.image_panel)
+
+        # Auto-load last image folder (or data/captures) so tree is ready immediately
+        default_folder = (
+            self.controller.session_state.get("last_image_folder")
+            or str(self.controller.data_dir / "captures")
+        )
+        self.image_panel.load_folder(default_folder)
 
         # ── Main 4 pages stacked widget ────────────────────────
         self.stack = QStackedWidget()
@@ -143,7 +179,7 @@ class MainWindow(QMainWindow):
             self.stack.addWidget(page)
         body = QHBoxLayout()
         body.setSpacing(12)
-        body.addWidget(self.image_panel)
+        body.addWidget(self.left_stack)
         body.addWidget(self.stack, 1)
         layout.addLayout(body, 1)
 
@@ -156,7 +192,63 @@ class MainWindow(QMainWindow):
 
         # Initial UI synchronization
         self._sync_res_combo()
+        self.controller.ui_mode_changed.connect(self._apply_ui_mode)
+        self.controller.registration_changed.connect(lambda *_: self._refresh_user_sidebar())
+        self.controller.active_profile_changed.connect(lambda *_: self._refresh_user_sidebar())
+        self.controller.calibrations_list_changed.connect(self._refresh_user_sidebar)
+        self._refresh_user_sidebar()
+        self._apply_ui_mode(self.controller.ui_mode)
         self.show_page("live")
+
+    def _refresh_user_sidebar(self):
+        regs = self.controller.list_registrations()
+        active_reg = (
+            str(self.controller.active_registration_path)
+            if self.controller.active_registration_path else None
+        )
+        self.user_sidebar.refresh_plates(regs, active_reg)
+
+        profiles = self.controller.calibration.list_profiles()
+        active_pid = (
+            self.controller.active_profile.profile_id
+            if self.controller.active_profile else None
+        )
+        self.user_sidebar.refresh_calibrations(profiles, active_pid)
+
+    def _on_sidebar_plate_selected(self, path_str: str):
+        try:
+            self.controller.load_registration_file(path_str)
+        except Exception as exc:
+            QMessageBox.warning(self, "Load Plate Error", str(exc))
+
+    def _on_sidebar_calib_selected(self, profile_id: str):
+        prof = self.controller.calibration.load_profile(profile_id)
+        if prof is not None:
+            self.controller.set_active_profile(prof)
+
+    def _open_inspection_settings(self):
+        dlg = InspectionSettingsDialog(self.controller, self.pages["live"], self)
+        dlg.exec()
+
+    def _apply_ui_mode(self, mode: str):
+        is_res = (mode == "research")
+        self.left_stack.setCurrentWidget(self.image_panel if is_res else self.user_sidebar)
+        self.edit_save_path.setVisible(is_res)
+        self.btn_browse_path.setVisible(is_res)
+        self.btn_capture.setVisible(is_res)
+        self.combo_res.setVisible(is_res)
+        if is_res:
+            self.subtitle.setText("High-Precision Optical Dimensional Metrology & Super-Resolution")
+            self.btn_mode_toggle.setText("🔬 Research Mode")
+            self.btn_mode_toggle.setStyleSheet(
+                "QPushButton#secondary { font-weight: 700; color: #7C3AED; border-color: #C4B5FD; background: #F5F3FF; }"
+            )
+        else:
+            self.subtitle.setText("Optical Hole Quality Inspection")
+            self.btn_mode_toggle.setText("👤 User Mode")
+            self.btn_mode_toggle.setStyleSheet(
+                "QPushButton#secondary { font-weight: 700; color: #0F172A; }"
+            )
 
     def _sync_res_combo(self):
         req_w = int(self.controller.camera_config.get("resolution_w", 3840))

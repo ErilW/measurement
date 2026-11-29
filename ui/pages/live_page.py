@@ -117,9 +117,15 @@ class LivePage(QWidget):
         self.spin_tolerance = QDoubleSpinBox()
         self.spin_tolerance.setRange(0.001, 5.0)
         self.spin_tolerance.setDecimals(3)
-        self.spin_tolerance.setValue(0.050)
+        last_tol = self.controller.session_state.get("last_tolerance")
+        self.spin_tolerance.setValue(float(last_tol) if last_tol is not None else 0.050)
         self.spin_tolerance.setSuffix(" mm")
-        self.spin_tolerance.valueChanged.connect(self._update_live_telemetry_bar)
+        self.spin_tolerance.valueChanged.connect(
+            lambda v: (
+                self.controller.save_session_state(last_tolerance=float(v)),
+                self._update_live_telemetry_bar(),
+            )
+        )
         cmd_bar.addWidget(self.spin_tolerance)
 
         self.lbl_stats_summary = QLabel("Run Stats: No run yet")
@@ -144,6 +150,10 @@ class LivePage(QWidget):
         self.lbl_tele_model = QLabel("SR Model: RAW")
         self.lbl_tele_model.setStyleSheet("font-weight:700; color: #4ADE80; font-size:9.5pt;")
         tele_layout.addWidget(self.lbl_tele_model)
+
+        self.lbl_tele_method = QLabel("Metode: LS_KONTUR")
+        self.lbl_tele_method.setStyleSheet("font-weight:700; color: #C084FC; font-size:9.5pt;")
+        tele_layout.addWidget(self.lbl_tele_method)
 
         self.lbl_tele_calib = QLabel("Calibration: No Profile")
         self.lbl_tele_calib.setStyleSheet("font-weight:700; color: #FBBF24; font-size:9.5pt;")
@@ -177,7 +187,9 @@ class LivePage(QWidget):
         tb_layout = QVBoxLayout(top_box)
         tb_layout.setSpacing(6)
 
-        row_meta = QHBoxLayout()
+        self.calib_row_widget = QWidget()
+        row_meta = QHBoxLayout(self.calib_row_widget)
+        row_meta.setContentsMargins(0, 0, 0, 0)
         row_meta.addWidget(QLabel("Program Calibration:"))
         self.combo_calibration = QComboBox()
         self.combo_calibration.currentIndexChanged.connect(self._on_calibration_selection_changed)
@@ -191,18 +203,24 @@ class LivePage(QWidget):
         self.lbl_active_res = QLabel("3840×2160")
         self.lbl_active_res.setStyleSheet("font-weight:700;color:#1D4ED8;")
         row_meta.addWidget(self.lbl_active_res)
-        tb_layout.addLayout(row_meta)
+        tb_layout.addWidget(self.calib_row_widget)
 
         reg_bar = QHBoxLayout()
-        self.btn_load_reg = QPushButton("📁 Load Registration JSON")
+        reg_bar.addWidget(QLabel("Plate:"))
+        self.combo_plate = QComboBox()
+        self.combo_plate.currentIndexChanged.connect(self._on_plate_selected)
+        reg_bar.addWidget(self.combo_plate, 1)
+
+        self.btn_load_reg = QPushButton("📁 Browse…")
         self.btn_load_reg.setObjectName("secondary")
+        self.btn_load_reg.setToolTip("Load external Registration JSON file")
         self.btn_load_reg.clicked.connect(self._load_registration)
         reg_bar.addWidget(self.btn_load_reg)
+        tb_layout.addLayout(reg_bar)
 
         self.lbl_plate_status = QLabel("No plate loaded")
-        self.lbl_plate_status.setStyleSheet("font-weight:700;color:#334155;")
-        reg_bar.addWidget(self.lbl_plate_status, 1)
-        tb_layout.addLayout(reg_bar)
+        self.lbl_plate_status.setStyleSheet("font-weight:700;color:#334155;font-size:8.5pt;")
+        tb_layout.addWidget(self.lbl_plate_status)
 
         right.addWidget(top_box)
 
@@ -217,10 +235,10 @@ class LivePage(QWidget):
         ts_layout.setContentsMargins(4, 6, 4, 4)
         ts_layout.setSpacing(8)
 
-        # Quick single inspect selectors
-        box_single = QFrame()
-        box_single.setStyleSheet("background:#F8FAFC;border:1px solid #E2E8F0;border-radius:6px;padding:6px;")
-        bs_layout = QVBoxLayout(box_single)
+        # Quick single inspect selectors (Research Mode)
+        self.box_single = QFrame()
+        self.box_single.setStyleSheet("background:#F8FAFC;border:1px solid #E2E8F0;border-radius:6px;padding:6px;")
+        bs_layout = QVBoxLayout(self.box_single)
         bs_layout.setSpacing(4)
 
         row_s1 = QHBoxLayout()
@@ -238,13 +256,21 @@ class LivePage(QWidget):
         row_s2 = QHBoxLayout()
         row_s2.addWidget(QLabel("Metode Ukur:"))
         self.combo_method = QComboBox()
-        self.combo_method.addItems(MEASURE_METHODS)
         from core.stage4_battery import BATTERY_METHODS as _BATT2
         self.combo_method.addItems(_BATT2)
+        self.combo_method.addItems(MEASURE_METHODS)
+        last_method = self.controller.session_state.get("last_method")
+        if last_method:
+            idx_m = self.combo_method.findText(last_method)
+            if idx_m >= 0:
+                self.combo_method.setCurrentIndex(idx_m)
+        self.combo_method.currentTextChanged.connect(
+            lambda m: self.controller.save_session_state(last_method=m)
+        )
         row_s2.addWidget(self.combo_method, 1)
         bs_layout.addLayout(row_s2)
 
-        ts_layout.addWidget(box_single)
+        ts_layout.addWidget(self.box_single)
 
         self.table_live = QTableWidget(0, 8)
         self.table_live.setHorizontalHeaderLabels([
@@ -451,12 +477,46 @@ class LivePage(QWidget):
 
         root.addWidget(panel, 5)
 
-        # Frame listener
+        # Frame & controller listeners
         self.controller.frame_ready.connect(self._on_frame)
+        self.controller.registration_changed.connect(self._on_controller_registration_changed)
+        self.controller.active_profile_changed.connect(self._on_controller_profile_changed)
+        self.controller.ui_mode_changed.connect(self._apply_ui_mode)
 
-        # Initial populate
+        # Initial populate + auto-load last session (langsung jalan)
         self._refresh_models_list()
-        self._refresh_calibration_profiles()
+        self._refresh_plates_list()
+        self._auto_load_initial_state()
+        self._apply_ui_mode(self.controller.ui_mode)
+
+    def apply_inspection_settings(self, model: str, method: str, tolerance: float):
+        """Apply SR model, Edge/MIC method, and tolerance from Settings popup."""
+        if model:
+            idx_m = self.combo_model.findText(model)
+            if idx_m >= 0:
+                self.combo_model.setCurrentIndex(idx_m)
+            self.controller.save_session_state(last_model=model)
+        if method:
+            idx_met = self.combo_method.findText(method)
+            if idx_met >= 0:
+                self.combo_method.setCurrentIndex(idx_met)
+            self.controller.save_session_state(last_method=method)
+        self.spin_tolerance.setValue(float(tolerance))
+        self.controller.save_session_state(last_tolerance=float(tolerance))
+        self._update_live_telemetry_bar()
+
+    def _apply_ui_mode(self, mode: str):
+        is_res = (mode == "research")
+        self.calib_row_widget.setVisible(is_res)
+        self.lbl_plate_status.setVisible(is_res)
+        self.box_single.setVisible(is_res)
+        self.tab_results.setTabVisible(1, is_res)
+        self.tab_results.setTabVisible(2, is_res)
+        self.tab_results.tabBar().setVisible(is_res)
+        if not is_res and self.tab_results.currentIndex() != 0:
+            self.tab_results.setCurrentIndex(0)
+        for col in (4, 5, 6):
+            self.table_live.setColumnHidden(col, not is_res)
 
     def _set_checklist_group(self, chk_dict: Dict[str, QCheckBox], state: bool):
         for chk in chk_dict.values():
@@ -513,6 +573,101 @@ class LivePage(QWidget):
         dlg.exec()
         self._refresh_models_list()
 
+    def _auto_load_initial_state(self):
+        """Auto-load last used (or first available) plate and best calibration on startup."""
+        last_reg = self.controller.session_state.get("last_registration_path")
+        loaded = False
+        if last_reg and Path(last_reg).exists():
+            try:
+                data, p = self.controller.load_registration_file(last_reg)
+                if data is not None:
+                    loaded = True
+            except Exception:
+                loaded = False
+        if not loaded and self.combo_plate.count() > 0:
+            first_path = self.combo_plate.itemData(0)
+            if first_path:
+                try:
+                    self.controller.load_registration_file(first_path)
+                    loaded = True
+                except Exception:
+                    pass
+        if not loaded:
+            self._refresh_calibration_profiles()
+
+    def _refresh_plates_list(self):
+        regs = self.controller.list_registrations()
+        curr_path = str(self.current_registration_path) if self.current_registration_path else ""
+        self.combo_plate.blockSignals(True)
+        self.combo_plate.clear()
+        for entry in regs:
+            label = f"{entry['plate_name']} ({entry['holes_count']} holes)"
+            self.combo_plate.addItem(label, str(entry["path"]))
+        if curr_path:
+            idx = self.combo_plate.findData(curr_path)
+            if idx >= 0:
+                self.combo_plate.setCurrentIndex(idx)
+        self.combo_plate.blockSignals(False)
+
+    def _on_plate_selected(self, index: int):
+        path = self.combo_plate.itemData(index)
+        if not path:
+            return
+        try:
+            self.controller.load_registration_file(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Load Error", f"Failed to load registration:\n{exc}")
+
+    def _on_controller_registration_changed(self, data, path_str: str):
+        self._refresh_plates_list()
+        if data is None:
+            return
+        self._apply_registration(data, path_str)
+
+    def _on_controller_profile_changed(self, profile):
+        if profile is None:
+            return
+        idx = self.combo_calibration.findData(profile.profile_id)
+        if idx >= 0 and self.combo_calibration.currentIndex() != idx:
+            self.combo_calibration.blockSignals(True)
+            self.combo_calibration.setCurrentIndex(idx)
+            self.combo_calibration.blockSignals(False)
+            self._update_live_telemetry_bar()
+
+    def _apply_registration(self, data: dict, path_str: str):
+        self.current_registration = data
+        self.current_registration_path = Path(path_str) if path_str else None
+        # Sync tolerance spinbox: plate override if present, else global preference default
+        plate_tol = data.get("tolerance_mm")
+        target_tol = float(plate_tol) if (plate_tol is not None and float(plate_tol) > 0) else self.controller.default_tolerance_mm()
+        self.spin_tolerance.blockSignals(True)
+        self.spin_tolerance.setValue(target_tol)
+        self.spin_tolerance.blockSignals(False)
+        if path_str:
+            idx = self.combo_plate.findData(path_str)
+            if idx >= 0:
+                self.combo_plate.blockSignals(True)
+                self.combo_plate.setCurrentIndex(idx)
+                self.combo_plate.blockSignals(False)
+        self._refresh_calibration_profiles()
+        pname = data.get("plate_name", Path(path_str).stem if path_str else "PLATE")
+        holes_count = len(data.get("holes", []))
+        binding_id = data.get("calibration_profile_id")
+        bound = self.controller.calibration.load_profile(binding_id) if binding_id else None
+        if bound:
+            binding_text = f"Locked: {bound.height_label} @ {bound.resolution_w}×{bound.resolution_h}"
+        else:
+            sel = self._selected_calibration_profile()
+            if sel and self.controller.is_profile_usable(sel):
+                binding_text = f"Auto-calib: {sel.height_label} @ {sel.resolution_w}×{sel.resolution_h}"
+            elif binding_id:
+                binding_text = "Calibration binding missing (auto-fallback)"
+            else:
+                binding_text = "Calibration unbound"
+        self.lbl_plate_status.setText(f"✓ {pname} ({holes_count} holes) | {binding_text}")
+        self._update_live_telemetry_bar()
+        self._update_grid_combinations_count()
+
     def _load_registration(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "Open Plate Registration JSON",
@@ -522,31 +677,13 @@ class LivePage(QWidget):
         if not path:
             return
 
-        import json
         try:
-            with open(path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            self.current_registration = data
-            self.current_registration_path = Path(path)
-            self._refresh_calibration_profiles()
-            pname = data.get("plate_name", Path(path).stem)
-            holes_count = len(data.get("holes", []))
-            binding_id = data.get("calibration_profile_id")
-            bound = self.controller.calibration.load_profile(binding_id) if binding_id else None
-            binding_text = (f"Locked: {bound.height_label} @ {bound.resolution_w}×{bound.resolution_h}"
-                            if bound else ("INVALID calibration binding" if binding_id else "Calibration not bound"))
-            self.lbl_plate_status.setText(f"✓ {pname} ({holes_count} holes) | {binding_text}")
-            self._update_live_telemetry_bar()
-            self._update_grid_combinations_count()
-            QMessageBox.information(
-                self, "Plate Loaded",
-                f"Loaded registration '{pname}' with {holes_count} registered holes."
-            )
+            self.controller.load_registration_file(path)
         except Exception as exc:
             QMessageBox.critical(self, "Load Error", f"Failed to load registration:\n{exc}")
 
     def _refresh_models_list(self):
-        curr = self.combo_model.currentText()
+        curr = self.combo_model.currentText() or self.controller.session_state.get("last_model", "")
         self.combo_model.blockSignals(True)
         self.combo_model.clear()
         models = self.controller.sr.get_all_model_names()
@@ -574,16 +711,33 @@ class LivePage(QWidget):
         binding_id = self.current_registration.get("calibration_profile_id") if self.current_registration else None
         self.combo_calibration.blockSignals(True)
         self.combo_calibration.clear()
-        for profile in self.controller.calibration.list_profiles():
+        profiles = self.controller.calibration.list_profiles()
+        for profile in profiles:
+            scale_txt = f"{profile.scale_mm_per_px:.4f}mm/px" if getattr(profile, "scale_mm_per_px", 0.0) > 0 else "no-scale"
             label = (f"{profile.height_label} @ {profile.resolution_w}×{profile.resolution_h} "
-                     f"[K:{'✓' if profile.camera_matrix is not None else '✗'}, "
+                     f"[{scale_txt}, K:{'✓' if profile.camera_matrix is not None else '✗'}, "
                      f"H:{'✓' if profile.H is not None else '✗'}] ({profile.profile_id})")
             self.combo_calibration.addItem(label, profile.profile_id)
+
         idx = self.combo_calibration.findData(binding_id) if binding_id else -1
+        if idx < 0 and self.controller.active_profile is not None:
+            idx = self.combo_calibration.findData(self.controller.active_profile.profile_id)
+        if idx < 0:
+            if self.latest_frame is not None:
+                fh, fw = self.latest_frame.shape[:2]
+            else:
+                fw = int(self.controller.camera_config.get("resolution_w", 3840))
+                fh = int(self.controller.camera_config.get("resolution_h", 2160))
+            best = self.controller.find_best_profile(fw, fh)
+            if best is not None:
+                idx = self.combo_calibration.findData(best.profile_id)
         if idx >= 0:
             self.combo_calibration.setCurrentIndex(idx)
         self.combo_calibration.blockSignals(False)
         self._sync_program_calibration_state()
+        sel = self._selected_calibration_profile()
+        if sel is not None:
+            self.controller.set_active_profile(sel)
 
     def _sync_program_calibration_state(self):
         binding_id = self.current_registration.get("calibration_profile_id") if self.current_registration else None
@@ -620,6 +774,8 @@ class LivePage(QWidget):
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     def _on_calibration_selection_changed(self):
+        prof = self._selected_calibration_profile()
+        self.controller.set_active_profile(prof)
         self._update_live_telemetry_bar()
 
     def _bind_calibration_to_registration(self):
@@ -656,7 +812,9 @@ class LivePage(QWidget):
         )
         shutil.copy2(self.current_registration_path, backup_path)
         self.current_registration_path.write_text(
-            json.dumps(self.current_registration, indent=2), encoding="utf-8")
+            self.controller.format_registration_json(self.current_registration),
+            encoding="utf-8",
+        )
         self.controller.set_active_profile(profile)
         self.lbl_plate_status.setText(
             f"{self.current_registration.get('plate_name', self.current_registration_path.stem)} | "
@@ -695,6 +853,7 @@ class LivePage(QWidget):
         self._update_live_telemetry_bar()
 
     def _on_model_changed(self):
+        self.controller.save_session_state(last_model=self.combo_model.currentText())
         self._update_live_telemetry_bar()
         self._maybe_prepare_model()
 
@@ -807,13 +966,20 @@ class LivePage(QWidget):
 
         model_name = self.combo_model.currentText() or "RAW"
         self.lbl_tele_model.setText(f"SR Model: {model_name}")
+        method_name = self.combo_method.currentText() or "LS_KONTUR"
+        self.lbl_tele_method.setText(f"Metode: {method_name}")
 
         profile_id = self.current_registration.get("calibration_profile_id") if self.current_registration else None
-        prof = self.controller.calibration.load_profile(profile_id) if profile_id else None
-        if prof is not None:
-            self.lbl_tele_calib.setText(f"Calib: LOCKED {prof.height_label} @ {prof.resolution_w}×{prof.resolution_h}")
+        bound_prof = self.controller.calibration.load_profile(profile_id) if profile_id else None
+        sel_prof = self._selected_calibration_profile()
+        if bound_prof is not None and sel_prof is not None and bound_prof.profile_id == sel_prof.profile_id:
+            self.lbl_tele_calib.setText(f"Calib: LOCKED {bound_prof.height_label} @ {bound_prof.resolution_w}×{bound_prof.resolution_h}")
+        elif sel_prof is not None and self.controller.is_profile_usable(sel_prof):
+            self.lbl_tele_calib.setText(f"Calib: {sel_prof.height_label} @ {sel_prof.resolution_w}×{sel_prof.resolution_h} (active)")
+        elif bound_prof is not None:
+            self.lbl_tele_calib.setText(f"Calib: LOCKED {bound_prof.height_label} @ {bound_prof.resolution_w}×{bound_prof.resolution_h}")
         else:
-            self.lbl_tele_calib.setText("Calib: ⚠ Program not bound")
+            self.lbl_tele_calib.setText("Calib: ⚠ None")
 
         tol = self.spin_tolerance.value()
         self.lbl_tele_tol.setText(f"Tol: ±{tol:.3f} mm")
@@ -1003,6 +1169,11 @@ class LivePage(QWidget):
         meas_list = []
         deltas = []
         invalid_count = 0
+        hole_tol_map = {
+            h.get("hole_id"): h.get("tolerance_mm")
+            for h in reg.get("holes", [])
+            if h.get("hole_id")
+        }
 
         for entry in assignments:
             hid = entry["hole_id"]
@@ -1083,7 +1254,8 @@ class LivePage(QWidget):
             if valid_measurement:
                 delta_d = measured_d_mm - nom
                 deltas.append(delta_d)
-                status = "PASS" if abs(delta_d) <= tolerance else "FAIL"
+                hole_tol = float(hole_tol_map.get(hid) or tolerance)
+                status = "PASS" if abs(delta_d) <= hole_tol else "FAIL"
                 status_color = (0, 220, 90) if status == "PASS" else (0, 0, 255)
                 label = f"{hname}: {measured_d_mm:.3f} mm (d{delta_d:+.3f})"
             else:
@@ -1151,11 +1323,21 @@ class LivePage(QWidget):
             mae = float(np.mean(np.abs(deltas)))
             sd = float(np.std(deltas, ddof=1)) if len(deltas) > 1 else 0.0
             max_ae = float(np.max(np.abs(deltas)))
-            self.lbl_stats_summary.setText(
-                f"{match_note}{' | ' + scale_note if scale_note else ''} | Valid: {len(deltas)}/{len(meas_list)} | "
-                f"Bias: {bias:+.4f} mm | MAE: {mae:.4f} mm | "
-                f"SD: {sd:.4f} mm | MaxAE: {max_ae:.4f} mm"
-            )
+            if self.controller.is_research_mode():
+                self.lbl_stats_summary.setText(
+                    f"{match_note}{' | ' + scale_note if scale_note else ''} | Valid: {len(deltas)}/{len(meas_list)} | "
+                    f"Bias: {bias:+.4f} mm | MAE: {mae:.4f} mm | "
+                    f"SD: {sd:.4f} mm | MaxAE: {max_ae:.4f} mm"
+                )
+            else:
+                pass_n = sum(1 for hm in meas_list if hm.status == "PASS")
+                fail_n = len(meas_list) - pass_n
+                if fail_n == 0:
+                    self.lbl_stats_summary.setText(f"✓ ALL PASS — {pass_n}/{len(meas_list)} holes within ±{tolerance:.3f} mm")
+                    self.lbl_stats_summary.setStyleSheet("font-weight:800;color:#065F46;background:#D1FAE5;padding:6px 14px;border-radius:6px;")
+                else:
+                    self.lbl_stats_summary.setText(f"✗ FAIL — {fail_n}/{len(meas_list)} holes out of ±{tolerance:.3f} mm tolerance")
+                    self.lbl_stats_summary.setStyleSheet("font-weight:800;color:#991B1B;background:#FEE2E2;padding:6px 14px;border-radius:6px;")
         else:
             bias = mae = sd = max_ae = 0.0
             self.lbl_stats_summary.setText(
@@ -1486,7 +1668,7 @@ class LivePage(QWidget):
     def on_activated(self):
         self._maybe_prepare_model()
         self._refresh_models_list()
+        self._refresh_plates_list()
         self._refresh_calibration_profiles()
         self._refresh_history_filters()
         self._update_live_telemetry_bar()
-        self.last_annotated_frame = None
