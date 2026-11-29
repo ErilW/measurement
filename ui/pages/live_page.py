@@ -1063,6 +1063,24 @@ class LivePage(QWidget):
         method = self.combo_method.currentText()
         tolerance = self.spin_tolerance.value()
 
+        # Jangan mulai inspeksi selagi thread prepare model masih
+        # jalan: engine dipakai bergantian (lihat _ENGINE_LOCK di
+        # core/sr_engine/runner.py). Tanpa guard ini, thread utama
+        # akan diam menunggu lock dan UI membeku sampai prepare selesai.
+        from core.sr_inference import OFFICIAL_MODELS
+        if (
+            model_name in OFFICIAL_MODELS
+            and self._prepare_thread is not None
+            and self._prepare_thread.isRunning()
+        ):
+            QMessageBox.warning(
+                self, "Model Sedang Disiapkan",
+                f"Model {model_name} masih disiapkan di latar "
+                "(unduh repo + bobot). Tunggu sampai status berubah "
+                "jadi siap, lalu tekan INSPECT lagi.",
+            )
+            return
+
         scale, prof, scale_note = self._resolve_scale()
         if scale is None:
             QMessageBox.critical(

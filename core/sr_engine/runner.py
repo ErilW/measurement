@@ -17,6 +17,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import cv2
@@ -27,6 +28,30 @@ from . import build as _build
 MODELS = ["EDSR", "SwinIR", "RCAN", "HAT", "Real-ESRGAN"]
 _ENGINE_DIR = Path(__file__).resolve().parent
 
+# Satu-satunya pengaman konkurensi engine. Semua pemakaian engine
+# (prepare di thread latar, inspeksi di thread utama, grid di thread
+# grid) berbagi satu work_dir yang sama (staging_in + output yang
+# sama), jadi dua run_engine_batch yang tumpang tindih saling
+# menghapus staging dan saling menimpa output. Tanpa lock ini,
+# prepare selalu gagal dengan "tidak menghasilkan keluaran untuk
+# '_prepare.png'" karena engine-nya malah memproses crop batch, dan
+# dua `git checkout` yang bersamaan tabrakan di index.lock. Lock ini
+# membuat run_engine_batch berjalan satu per satu; pemanggil yang
+# datang belakangan menunggu, bukan gagal.
+_ENGINE_LOCK = threading.RLock()
+
+
+def _remove_stale_git_locks(work_dir):
+    """Hapus index.lock sisa dari run yang mati (mis. tabrakan git
+    checkout saat dua engine jalan bersamaan). Aman dihapus karena
+    pemanggil sudah memegang _ENGINE_LOCK, jadi tidak ada engine lain
+    yang sedang git checkout."""
+    for lock in Path(work_dir).glob("*/.git/index.lock"):
+        try:
+            lock.unlink()
+        except OSError:
+            pass
+
 
 def _python_exe() -> str:
     return os.environ.get("SR_ENGINE_PYTHON") or sys.executable
@@ -34,6 +59,10 @@ def _python_exe() -> str:
 
 def run_engine_batch(model, images, work_dir, log=None):
     """Jalankan satu model atas banyak gambar sekaligus.
+
+    Dijalankan satu per satu lewat _ENGINE_LOCK (lihat catatan di
+    atas): prepare, inspeksi, dan grid berbagi satu work_dir, jadi
+    tanpa lock mereka saling menghapus staging/output.
 
     Args:
         model: salah satu dari MODELS.
@@ -47,10 +76,17 @@ def run_engine_batch(model, images, work_dir, log=None):
     Raises:
         RuntimeError: bila engine gagal (log disertakan di pesan).
     """
+    with _ENGINE_LOCK:
+        return _run_engine_batch_inner(model, images, work_dir, log=log)
+
+
+def _run_engine_batch_inner(model, images, work_dir, log=None):
+    """Isi asli run_engine_batch (lihat wrapper di atas)."""
     if model not in MODELS:
         raise ValueError(f"model engine tidak dikenal: {model}")
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
+    _remove_stale_git_locks(work_dir)
     staging = work_dir / "staging_in"
     if staging.exists():
         shutil.rmtree(staging)
