@@ -1,4 +1,5 @@
 import os
+import time
 import uuid
 import hashlib
 import json
@@ -10,7 +11,7 @@ import numpy as np
 from PySide6.QtCore import Qt, QThread, Signal, QTimer
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
-    QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QFrame,
+    QApplication, QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QFrame,
     QTableWidget, QTableWidgetItem, QHeaderView, QComboBox, QDoubleSpinBox,
     QMessageBox, QFileDialog, QTabWidget, QCheckBox, QProgressBar, QGroupBox,
     QScrollArea, QTreeWidget, QTreeWidgetItem
@@ -133,6 +134,16 @@ class LivePage(QWidget):
         cmd_bar.addWidget(self.lbl_stats_summary, 1)
 
         left.addLayout(cmd_bar)
+
+        # Progress bar Inspeksi (SR + pengukuran): disembunyikan sampai
+        # INSPECT ditekan, supaya pengguna tahu proses sedang jalan dan
+        # sampai di tahap mana. (Progress bar grid search terpisah.)
+        self.progress_inspect = QProgressBar()
+        self.progress_inspect.setVisible(False)
+        self.progress_inspect.setTextVisible(True)
+        self.progress_inspect.setRange(0, 100)
+        self.progress_inspect.setValue(0)
+        left.addWidget(self.progress_inspect)
 
         # ── Persistent Live Telemetry & System Status Footer Bar ──
         telemetry_frame = QFrame()
@@ -1046,6 +1057,9 @@ class LivePage(QWidget):
         circle, enhance the crop with the selected SR model, pick the
         edge with the selected method, and read the diameter.
         """
+        # Cycle time (CT): dihitung dari INSPECT ditekan sampai hasil
+        # tampil, ditampilkan di ringkasan akhir.
+        t0 = time.perf_counter()
         if self.latest_frame is None:
             QMessageBox.warning(
                 self, "No Image",
@@ -1173,27 +1187,42 @@ class LivePage(QWidget):
                 crops_in[entry["hole_id"]] = crop0
         sr_crops = {}
         if crops_in:
+            self.progress_inspect.setVisible(True)
+            self.progress_inspect.setRange(0, 100)
+            self.progress_inspect.setValue(5)
+            self.progress_inspect.setFormat("Menjalankan SR… %p%")
+            self.lbl_stats_summary.setText("Menjalankan SR…")
+            QApplication.processEvents()
             try:
                 sr_crops = self.controller.sr.apply_sr_batch(crops_in, model_name)
             except Exception as exc:
+                self.progress_inspect.setVisible(False)
                 QMessageBox.critical(
                     self, "SR Gagal",
                     f"Model {model_name} gagal jalan:\n\n{str(exc)[-1500:]}\n\n"
                     "Pengukuran dibatalkan, TIDAK diganti RAW diam diam.",
                 )
                 return
+            self.progress_inspect.setValue(25)
+            self.progress_inspect.setFormat("Mengukur lubang… %p%")
+            self.lbl_stats_summary.setText("Mengukur lubang…")
+            QApplication.processEvents()
 
         # ── Per hole: SR crop -> edge method -> measure ─────────────
         meas_list = []
         deltas = []
         invalid_count = 0
+        # Alasan gagal per lubang (sebelumnya hanya tercetak di console,
+        # sehingga pengguna tidak tahu kenapa dari UI).
+        fail_reasons = {}
         hole_tol_map = {
             h.get("hole_id"): h.get("tolerance_mm")
             for h in reg.get("holes", [])
             if h.get("hole_id")
         }
 
-        for entry in assignments:
+        n_holes = len(assignments)
+        for _idx, entry in enumerate(assignments):
             hid = entry["hole_id"]
             hname = entry["name"]
             nom = float(entry["nominal_mm"] or 10.0)
@@ -1234,7 +1263,9 @@ class LivePage(QWidget):
                                 measured_d_mm = float(d_batt) / factor * scale
                                 valid_measurement = measured_d_mm > 0.0
                         elif method.startswith("MIC"):
-                            res_mic = measure_hole_mic(sr_crop)
+                            # factor diteruskan supaya kernel blur/close
+                            # dan min-area di-scale (temuan FASE 5).
+                            res_mic = measure_hole_mic(sr_crop, factor=factor)
                             if "diameter_px" in res_mic:
                                 measured_d_mm = (
                                     float(res_mic["diameter_px"]) / factor * scale
@@ -1251,7 +1282,11 @@ class LivePage(QWidget):
                             )
                             best_cnt = find_best_hole_contour(
                                 binary_crop,
-                                min_area=30.0,
+                                # Luas tumbuh dengan kuadrat faktor SR,
+                                # jadi min-area ikut di-scale (30 -> 480
+                                # pada 4x), kalau tidak kontur SR yang
+                                # valid bisa terbuang.
+                                min_area=30.0 * factor * factor,
                                 expected_center=(
                                     (raw_cx - x1) * factor, (raw_cy - y1) * factor
                                 ),
@@ -1267,7 +1302,18 @@ class LivePage(QWidget):
                                     )
                                     valid_measurement = measured_d_mm > 0.0
                     except Exception as exc:
+                        # Simpan alasannya untuk ditampilkan di UI
+                        # (sebelumnya hanya tercetak di console).
+                        fail_reasons[hid] = str(exc)
                         print(f"[Inspection] {hid} failed: {exc}")
+
+            # Progress per lubang + beri kesempatan UI menggambar ulang.
+            if n_holes:
+                self.progress_inspect.setValue(
+                    25 + int(75 * (_idx + 1) / max(1, n_holes))
+                )
+                self.progress_inspect.setFormat(f"Mengukur {hid}… %p%")
+                QApplication.processEvents()
 
             if valid_measurement:
                 delta_d = measured_d_mm - nom
@@ -1336,6 +1382,17 @@ class LivePage(QWidget):
         self.last_annotated_frame = annotated
         self.camera.set_frame(annotated)
 
+        # Selesai: sembunyikan progress + hitung cycle time (CT).
+        ct_s = time.perf_counter() - t0
+        ct_text = f" | CT: {ct_s:.1f} dtk"
+        self.progress_inspect.setVisible(False)
+
+        # Alasan gagal paling umum (untuk ringkasan + popup bila semua gagal).
+        top_reason = ""
+        if fail_reasons:
+            from collections import Counter
+            top_reason = Counter(fail_reasons.values()).most_common(1)[0][0]
+
         if deltas:
             bias = float(np.mean(deltas))
             mae = float(np.mean(np.abs(deltas)))
@@ -1345,22 +1402,27 @@ class LivePage(QWidget):
                 self.lbl_stats_summary.setText(
                     f"{match_note}{' | ' + scale_note if scale_note else ''} | Valid: {len(deltas)}/{len(meas_list)} | "
                     f"Bias: {bias:+.4f} mm | MAE: {mae:.4f} mm | "
-                    f"SD: {sd:.4f} mm | MaxAE: {max_ae:.4f} mm"
+                    f"SD: {sd:.4f} mm | MaxAE: {max_ae:.4f} mm{ct_text}"
                 )
             else:
                 pass_n = sum(1 for hm in meas_list if hm.status == "PASS")
                 fail_n = len(meas_list) - pass_n
                 if fail_n == 0:
-                    self.lbl_stats_summary.setText(f"✓ ALL PASS — {pass_n}/{len(meas_list)} holes within ±{tolerance:.3f} mm")
+                    self.lbl_stats_summary.setText(f"✓ ALL PASS — {pass_n}/{len(meas_list)} holes within ±{tolerance:.3f} mm{ct_text}")
                     self.lbl_stats_summary.setStyleSheet("font-weight:800;color:#065F46;background:#D1FAE5;padding:6px 14px;border-radius:6px;")
                 else:
-                    self.lbl_stats_summary.setText(f"✗ FAIL — {fail_n}/{len(meas_list)} holes out of ±{tolerance:.3f} mm tolerance")
+                    self.lbl_stats_summary.setText(f"✗ FAIL — {fail_n}/{len(meas_list)} holes out of ±{tolerance:.3f} mm tolerance{ct_text}")
                     self.lbl_stats_summary.setStyleSheet("font-weight:800;color:#991B1B;background:#FEE2E2;padding:6px 14px;border-radius:6px;")
         else:
             bias = mae = sd = max_ae = 0.0
+            # Semua lubang INVALID: tampilkan merah mencolok + alasan
+            # gagalnya, supaya pengguna langsung tahu dari UI (bukan
+            # cuma dari console). Alasan paling umum ditampilkan.
             self.lbl_stats_summary.setText(
-                f"Valid: 0/{len(meas_list)} | No valid hole measurements"
+                f"✗ GAGAL — Valid: 0/{len(meas_list)} | No valid hole measurements"
+                f"{' | ' + top_reason if top_reason else ''}{ct_text}"
             )
+            self.lbl_stats_summary.setStyleSheet("font-weight:800;color:#991B1B;background:#FEE2E2;padding:6px 14px;border-radius:6px;")
 
         run_id = f"RUN_{uuid.uuid4().hex[:8].upper()}"
         plate_id = reg.get("registration_id", "PLATE_01")
@@ -1391,10 +1453,26 @@ class LivePage(QWidget):
         self.tab_results.setCurrentIndex(0)
 
         if invalid_count:
+            reasons = "; ".join(
+                f"{hid}: {reason}"
+                for hid, reason in list(fail_reasons.items())[:5]
+            )
             self.lbl_stats_summary.setToolTip(
+                f"{invalid_count} hole(s) were marked INVALID. "
+                "No registration-size fallback was used. "
+                f"Penyebab: {reasons}" if reasons else
                 f"{invalid_count} hole(s) were marked INVALID. "
                 "No registration-size fallback was used."
             )
+            if invalid_count == len(meas_list) and meas_list:
+                # Semua gagal: pastikan pengguna melihatnya, jangan
+                # hanya lewat label/tooltip.
+                QMessageBox.warning(
+                    self, "Inspection Gagal",
+                    f"Semua {len(meas_list)} lubang gagal diukur (INVALID).\n\n"
+                    f"Penyebab: {top_reason if top_reason else 'tidak diketahui'}\n\n"
+                    "Periksa pencahayaan / posisi plat, lalu tekan INSPECT lagi.",
+                )
 
     # ─────────────────────────────────────────────────────────────────
     # Combinatorial Grid Search Experiment Runner

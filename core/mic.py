@@ -16,6 +16,11 @@ from typing import Dict, Optional, Tuple
 import cv2
 import numpy as np
 
+try:
+    from core.scale_utils import scaled_kernel, scaled_min_area
+except ImportError:  # dipakai sebagai modul top-level di luar paket
+    from scale_utils import scaled_kernel, scaled_min_area  # type: ignore
+
 
 def maximum_inscribed_circle(
     mask: np.ndarray,
@@ -72,6 +77,7 @@ def maximum_inscribed_circle(
 
 def segment_hole_mask(
     gray_roi: np.ndarray,
+    factor: float = 1.0,
 ) -> Optional[np.ndarray]:
     """Segment the hole silhouette inside one ROI.
 
@@ -79,10 +85,20 @@ def segment_hole_mask(
     the two; the component nearest the ROI centre is the target hole
     (neighbouring holes may intrude at the ROI corners).
 
+    Args:
+        gray_roi: Grayscale ROI around one hole.
+        factor: Upscale factor of this ROI vs the native image
+            (1.0 for RAW, 4.0 for an x4 SR crop). Blur / close kernel
+            and the minimum area are scaled by it, so the pipeline
+            behaves the same in physical units at any scale
+            (FASE 5 finding, 30 Nov 2026: an un-scaled 5 px close
+            kernel shifted MIC diameters by -0.12..-0.29 mm).
+
     Returns:
         Filled ``uint8`` mask of the target hole, or ``None``.
     """
-    blur = cv2.GaussianBlur(gray_roi, (5, 5), 0)
+    k = scaled_kernel(5, factor)
+    blur = cv2.GaussianBlur(gray_roi, (k, k), 0)
     _, binary = cv2.threshold(
         blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
     )
@@ -93,17 +109,31 @@ def segment_hole_mask(
         binary = cv2.bitwise_not(binary)
     binary = cv2.morphologyEx(
         binary, cv2.MORPH_CLOSE,
-        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)),
     )
     n, labels, stats, centroids = cv2.connectedComponentsWithStats(
         (binary > 0).astype(np.uint8), connectivity=8
     )
     if n <= 1:
         return None
+    roi_area = float(h * w)
+    min_area = scaled_min_area(30, factor)
     centre = np.array([w / 2.0, h / 2.0])
     best_label, best_dist = None, None
     for label in range(1, n):
-        if stats[label, cv2.CC_STAT_AREA] < 30:
+        area = float(stats[label, cv2.CC_STAT_AREA])
+        if area < min_area:
+            continue
+        # A component covering most of the ROI (or touching its border)
+        # is background / the whole frame, not a hole. Without this
+        # check a uniform image yields a bogus giant "hole".
+        if area > 0.60 * roi_area:
+            continue
+        x = int(stats[label, cv2.CC_STAT_LEFT])
+        y = int(stats[label, cv2.CC_STAT_TOP])
+        ww = int(stats[label, cv2.CC_STAT_WIDTH])
+        hh = int(stats[label, cv2.CC_STAT_HEIGHT])
+        if x <= 0 or y <= 0 or x + ww >= w or y + hh >= h:
             continue
         d = float(np.hypot(*(centroids[label] - centre)))
         if best_dist is None or d < best_dist:
@@ -116,6 +146,7 @@ def segment_hole_mask(
 def measure_hole_mic(
     image: np.ndarray,
     roi: Optional[Tuple[int, int, int, int]] = None,
+    factor: float = 1.0,
 ) -> Dict[str, float]:
     """Measure one hole's MIC diameter.
 
@@ -123,6 +154,9 @@ def measure_hole_mic(
         image: Full frame (BGR or grayscale).
         roi: ``(x, y, w, h)`` window around the hole, or ``None`` for
             the whole frame.
+        factor: Upscale factor of ``image`` vs the native image
+            (1.0 for RAW, 4.0 for an x4 SR crop); scales the blur /
+            close kernel and minimum area (see ``segment_hole_mask``).
 
     Returns:
         Dict with ``center_x``, ``center_y`` (full-frame px),
@@ -141,7 +175,7 @@ def measure_hole_mic(
     gray = (
         cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
     )
-    mask = segment_hole_mask(gray)
+    mask = segment_hole_mask(gray, factor=factor)
     if mask is None:
         return {"error": "Hole silhouette not found in ROI."}
     result = maximum_inscribed_circle(mask)

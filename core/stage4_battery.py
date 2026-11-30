@@ -14,6 +14,10 @@ stagnan. GT tidak pernah masuk ke pemilihan.
 import cv2, numpy as np, json, os
 from scipy.interpolate import CubicSpline
 from scipy.optimize import minimize
+try:
+    from core.scale_utils import scaled_kernel
+except ImportError:  # dipakai sebagai modul top-level di luar paket
+    from scale_utils import scaled_kernel  # type: ignore
 def bilinear(img, xs, ys):
     h, w = img.shape
     x0 = np.floor(xs).astype(int); y0 = np.floor(ys).astype(int)
@@ -32,10 +36,32 @@ def kasa(pts):
     cx, cy, c = sol
     return cx, cy, np.sqrt(max(c + cx ** 2 + cy ** 2, 0.0))
 
-def segment_crop(gray, offset=0):
-    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+def segment_crop(gray, offset=0, factor=1.0):
+    """Segment hole candidates in one crop.
+
+    Args:
+        gray: Grayscale crop (the hole should be its largest component).
+        offset: Otsu threshold offset (intensity units).
+        factor: Upscale factor of this crop vs the native image
+            (1.0 for RAW, 4.0 for an x4 SR crop). The blur kernel is
+            scaled by it, so the pipeline behaves the same in
+            physical units at any scale.
+
+    Polarity: the hole sits at the crop centre. If the centre is dark
+    the hole is the dark region (e.g. front-lit frame), so the binary
+    image is inverted and the hole becomes the foreground. Without
+    this, a dark-hole crop yields zero components and the caller
+    crashes on ``max()`` of an empty list.
+    """
+    ks = scaled_kernel(5, factor)
+    blur = cv2.GaussianBlur(gray, (ks, ks), 0)
     otsu, _ = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     _, bw = cv2.threshold(blur, float(np.clip(otsu + offset, 1, 254)), 255, cv2.THRESH_BINARY)
+    h0, w0 = bw.shape
+    cy, cx = h0 // 2, w0 // 2
+    centre = bw[max(0, cy - 2):cy + 3, max(0, cx - 2):cx + 3]
+    if float(centre.mean()) < 127.0:
+        bw = cv2.bitwise_not(bw)
     n, lab, stats, cent = cv2.connectedComponentsWithStats(bw, 8)
     H, W = gray.shape; area = H * W; holes = []
     for i in range(1, n):
@@ -57,8 +83,8 @@ def segment_crop(gray, offset=0):
                       'bbox': (x, y, w, h), 'label': i, 'lab': lab})
     return holes
 
-def comp_for_crop(gray, hole0, offset):
-    holes = segment_crop(gray, offset)
+def comp_for_crop(gray, hole0, offset, factor=1.0):
+    holes = segment_crop(gray, offset, factor=factor)
     if not holes:
         return None
     d = [np.hypot(h['cx'] - hole0['cx'], h['cy'] - hole0['cy']) for h in holes]
@@ -123,8 +149,9 @@ def zernike_points(gray, contour, N, stride=2):
         pts.append([xi + l * c * np.cos(phi), yi + l * c * np.sin(phi)])
     return np.array(pts) if pts else np.empty((0, 2))
 
-def canny_points(gray, hole, sigma):
-    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+def canny_points(gray, hole, sigma, factor=1.0):
+    ks = scaled_kernel(5, factor)
+    blur = cv2.GaussianBlur(gray, (ks, ks), 0)
     med = float(np.median(blur))
     lo = max(0.0, (1 - sigma) * med); hi = min(255.0, (1 + sigma) * med)
     ed = cv2.Canny(blur, lo, hi)
@@ -168,18 +195,25 @@ def mcc_d(contour):
 
 def sweep_methods(gray, factor):
     rng = np.random.default_rng(42)
-    hole = max(segment_crop(gray, 0), key=lambda h: h['area'])
+    holes = segment_crop(gray, 0, factor=factor)
+    if not holes:
+        # No hole found in this crop (e.g. wrong polarity, empty
+        # crop): do NOT crash on max() of an empty list. Return empty
+        # sweeps so measure_battery yields NaN for every method and
+        # the caller marks the hole INVALID instead of raising.
+        return None, {m: {} for m in BATTERY_METHODS}
+    hole = max(holes, key=lambda h: h['area'])
     S = {}
     S['LS_KONTUR'] = {s: 2 * kasa(hole['contour'][::s])[2] for s in [1, 2, 4, 8, 16]}
     S['RANSAC'] = {t: ransac_d(hole['contour'], t * factor, rng, hole['r'] * 2)
                    for t in [0.3, 0.5, 1.0, 2.0, 3.0]}
     swl, swr = {}, {}
     for sg in [0.1, 0.2, 0.33, 0.5]:
-        pts = canny_points(gray, hole, sg)
+        pts = canny_points(gray, hole, sg, factor=factor)
         swl[sg] = 2 * kasa(pts)[2] if len(pts) >= 20 else np.nan
         swr[sg] = ransac_d(pts, 1.0 * factor, rng, hole['r'] * 2) if len(pts) >= 20 else np.nan
     S['CANNY_LS'] = swl; S['CANNY_RANSAC'] = swr
-    blur = cv2.medianBlur(gray, 5)
+    blur = cv2.medianBlur(gray, scaled_kernel(5, factor))
     sw = {}
     for dp in [1, 2]:
         for p2 in [10, 15, 20, 25, 30, 40]:
@@ -201,7 +235,7 @@ def sweep_methods(gray, factor):
                           for t in [0.5, 1.0, 2.0]} if len(spts) >= 20 else {0.5: np.nan, 1.0: np.nan, 2.0: np.nan}
     swi, swc = {}, {}
     for off in [-10, -5, 0, 5, 10]:
-        comp = comp_for_crop(gray, hole, off)
+        comp = comp_for_crop(gray, hole, off, factor=factor)
         if comp is None:
             swi[off] = swc[off] = np.nan; continue
         x, y, w, h = comp['bbox']
