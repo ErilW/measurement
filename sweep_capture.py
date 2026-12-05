@@ -1558,7 +1558,7 @@ class Sweeper:
     # -- sweep penuh ---------------------------------------------------------
     def run(self, exposure_start, focus_center, repeats=2, shuffle=False,
             shuffle_seed=20261205, resolutions=None, brightness_levels=None,
-            sat_values=None, contrast_values=None):
+            sat_values=None, contrast_values=None, exposure_min=EXPOSURE_MIN):
         """Loop RESOLUSI (terluar) -> BRIGHTNESS (PWM lampu) -> ulangan ->
         sat x contrast -> exposure -> focus. Untuk tiap resolusi, kamera
         di-set lebar/tingginya sekali (set_resolution + verifikasi) lalu
@@ -1622,7 +1622,7 @@ class Sweeper:
                         for sat, contrast in combos:
                             bad_streak = 0
                             try:
-                                for exposure in range(exposure_start, EXPOSURE_MIN - 1, -1):
+                                for exposure in range(exposure_start, exposure_min - 1, -1):
                                     try:
                                         results = self.focus_walk(sat, contrast, exposure,
                                                                   focus_center, rep)
@@ -1757,7 +1757,8 @@ def parse_int_list(value, name, lo, hi, default):
 def print_dry_run(max_photos, exposure_start, focus_center, repeats=2,
                   shuffle=False, shuffle_seed=20261205, resolutions=None,
                   log_csv_path=None, brightness_levels=None, sat_values=None,
-                  contrast_values=None, arduino_port=None, no_arduino=False):
+                  contrast_values=None, arduino_port=None, no_arduino=False,
+                  exposure_min=EXPOSURE_MIN):
     """Rencana sweep TANPA menyentuh kamera (dan tanpa membuat folder).
     Bila log_csv_path diberikan dan filenya ada, laporkan berapa setting
     yang akan di-skip karena sudah ada di log itu (resume) — log lama
@@ -1796,7 +1797,7 @@ def print_dry_run(max_photos, exposure_start, focus_center, repeats=2,
              else "tetap (sat naik, lalu contrast naik)"))
     print("  ulangan per setting   : %d (--repeats)" % repeats)
     print("  exposure              : %d turun sampai %d (batas luar, %d nilai)"
-          % (exposure_start, EXPOSURE_MIN, exposure_start - EXPOSURE_MIN + 1))
+          % (exposure_start, exposure_min, exposure_start - exposure_min + 1))
     print("  focus                 : peak-find adaptif dari tengah %d, langkah %d,"
           % (focus_center, FOCUS_STEP))
     print("                          jalan naik lalu turun; berhenti tiap arah setelah")
@@ -1821,7 +1822,7 @@ def print_dry_run(max_photos, exposure_start, focus_center, repeats=2,
     worst_focus = (FOCUS_MAX - focus_center) // FOCUS_STEP + \
         (focus_center - FOCUS_MIN) // FOCUS_STEP + 1
     worst = len(resolutions) * n_pwm * len(sat_values) * len(contrast_values) * repeats * \
-        (exposure_start - EXPOSURE_MIN + 1) * worst_focus
+        (exposure_start - exposure_min + 1) * worst_focus
     print("  batas atas kasar      : %d foto (bila focus jalan penuh tiap exposure;"
           % worst)
     print("                          kenyataannya jauh lebih sedikit karena peak-find")
@@ -1829,7 +1830,7 @@ def print_dry_run(max_photos, exposure_start, focus_center, repeats=2,
     # Perkiraan realistis: peak-find biasanya menguji ~7 nilai focus per
     # exposure (tengah + beberapa langkah tiap arah), bukan 501.
     realistis = len(resolutions) * n_pwm * len(sat_values) * len(contrast_values) * repeats * \
-        (exposure_start - EXPOSURE_MIN + 1) * 7
+        (exposure_start - exposure_min + 1) * 7
     print("  perkiraan realistis   : ~%d foto (peak-find ~7 focus per exposure; "
           "aturan 2-exposure-jelek memotong ujung gelap/terang)" % realistis)
     # Resume: berapa setting yang sudah ada di log dan akan di-skip.
@@ -1947,7 +1948,11 @@ def parse_args(argv=None):
     ap.add_argument("--dry-run", action="store_true",
                     help="tampilkan rencana sweep saja, tanpa menyentuh kamera")
     ap.add_argument("--exposure-start", type=int, default=EXPOSURE_START,
-                    help="exposure awal (default -1, turun sampai -9)")
+                    help="exposure awal (default -1, turun sampai --exposure-min)")
+    ap.add_argument("--exposure-min", type=int, default=EXPOSURE_MIN,
+                    help="exposure paling gelap yang dicoba (default -9); "
+                         "misal --exposure-min -6 untuk memotong -7/-8/-9 "
+                         "yang sudah ketahuan jelek")
     ap.add_argument("--resolutions", default=None, metavar="TAG[,TAG...]",
                     help="resolusi yang dijalankan, dipisah koma, misal "
                          "--resolutions 2K atau --resolutions 2K,720,1080 "
@@ -2035,7 +2040,7 @@ def main(argv=None):
                       args.repeats, args.shuffle, args.shuffle_seed,
                       args.resolutions, dry_log_csv, args.brightness_levels,
                       args.sat_values, args.contrast_values,
-                      args.arduino_port, args.no_arduino)
+                      args.arduino_port, args.no_arduino, args.exposure_min)
         _alarm("Dry-run selesai", "Rencana sweep ditampilkan, kamera tidak disentuh.")
         return 0
 
@@ -2167,7 +2172,8 @@ def main(argv=None):
         stop_reason = sweeper.run(args.exposure_start, args.focus_center,
                                   args.repeats, args.shuffle, args.shuffle_seed,
                                   args.resolutions, args.brightness_levels,
-                                  args.sat_values, args.contrast_values)
+                                  args.sat_values, args.contrast_values,
+                                  args.exposure_min)
     except KeyboardInterrupt:
         stop_reason = "dihentikan pengguna (Ctrl+C)"
         print("\nDihentikan pengguna (Ctrl+C) — menulis ringkasan...")
