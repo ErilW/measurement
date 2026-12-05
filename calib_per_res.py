@@ -8,11 +8,21 @@ lalu bandingkan mm/px-nya dengan calib.py.
   python calib_per_res.py
   python calib_per_res.py --resolutions 4K,720 --pwm 192
   python calib_per_res.py --output-dir D:/calib_4l --no-arduino
+  python calib_per_res.py --no-tkinter   (tanpa popup, keyboard saja)
 
 Jendela preview live menampilkan resolusi aktif, PWM Arduino, focus,
 exposure, contrast, saturation, mode CALIB, dan jumlah foto yang sudah
 ditangkap. Foto disimpan sebagai calib_<RESTAG>_<n>.png, misal
 calib_4K_001.png dan calib_720_001.png.
+
+Popup setting tkinter (window terpisah "Setting — Calib per-res") berisi
+slider Focus / Exposure / Contrast / Saturation / PWM Arduino, pilihan
+resolusi, toggle CALIB, tombol Capture, dan label folder + jumlah foto.
+Semua kontrol popup mengubah state yang sama dengan keyboard dan langsung
+berlaku (live apply; slider kamera/Arduino di-debounce 150 ms supaya tidak
+membanjiri kamera saat digeser). Menutup popup (tombol X) = keluar dengan
+rapi, sama seperti Q. Flag --no-tkinter menonaktifkan popup (keyboard
+saja); bila tkinter tidak tersedia, program lanjut tanpa popup.
 
 TOMBOL:
   SPACE      = tangkap foto (simpan PNG)
@@ -45,6 +55,13 @@ import time
 import cv2
 import numpy as np
 
+try:
+    import tkinter as tk
+    TK_AVAILABLE = True
+except ImportError:
+    tk = None  # type: ignore
+    TK_AVAILABLE = False
+
 # ---------------------------------------------------------------------------
 # Konstanta (SAMA seperti sweep_capture.py)
 # ---------------------------------------------------------------------------
@@ -65,6 +82,16 @@ FOCUS_DEFAULT = 450
 EXPOSURE_DEFAULT = -7
 CONTRAST_DEFAULT = 33
 SATURATION_DEFAULT = 0
+
+# Rentang slider popup setting tkinter (konsisten dengan nilai yang sudah
+# dipakai: focus 0-1000 default 450, exposure -13..0 default -7,
+# contrast/saturation 0-255 default 33/0, PWM 0-255 default 192).
+FOCUS_MIN, FOCUS_MAX = 0, 1000
+EXPOSURE_MIN, EXPOSURE_MAX = -13, 0
+CONTRAST_MIN, CONTRAST_MAX = 0, 255
+SATURATION_MIN, SATURATION_MAX = 0, 255
+PWM_MIN, PWM_MAX = 0, 255
+SLIDER_DEBOUNCE_MS = 150  # tunda apply kamera/Arduino saat slider digeser
 
 ARDUINO_PORT = "COM6"
 ARDUINO_BAUD = 9600
@@ -355,6 +382,274 @@ class Overlay:
 
 
 # ---------------------------------------------------------------------------
+# Popup setting tkinter (opsional; --no-tkinter untuk menonaktifkan)
+# ---------------------------------------------------------------------------
+class SettingsPopup:
+    """Window setting tkinter terpisah (Toplevel) di samping preview OpenCV.
+
+    Semua kontrol mengubah state dict yang SAMA dengan kontrol keyboard
+    dan langsung berlaku (live apply). Slider kamera/Arduino di-debounce
+    150 ms supaya tidak membanjiri kamera saat digeser. Keyboard dan
+    popup disinkronkan dua arah: loop utama memanggil sync_from_state()
+    setiap iterasi.
+
+    Menutup popup (tombol X) = keluar dengan rapi, sama seperti Q.
+    """
+
+    def __init__(self, state, apply_camera, send_pwm, switch_resolution,
+                 capture):
+        """state: dict state main(). apply_camera/send_pwm: closure tanpa
+        argumen. switch_resolution(tag): -> bool. capture(): -> bool."""
+        self.state = state
+        self._apply_camera = apply_camera
+        self._send_pwm = send_pwm
+        self._switch_resolution = switch_resolution
+        self._capture = capture
+        self.closed = False
+        self._syncing = False
+        self._apply_after_id = None
+        self._pwm_after_id = None
+
+        self.root = tk.Tk()
+        self.root.withdraw()  # root disembunyikan; popup yang terlihat
+        self.win = tk.Toplevel(self.root)
+        self.win.title("Setting — Calib per-res")
+        self.win.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        tags = [t for _w, _h, t in state["res_list"]]
+        self.var_focus = tk.IntVar(value=int(state["focus"]))
+        self.var_exposure = tk.IntVar(value=int(state["exposure"]))
+        self.var_contrast = tk.IntVar(value=int(state["contrast"]))
+        self.var_saturation = tk.IntVar(value=int(state["saturation"]))
+        self.var_pwm = tk.IntVar(value=int(state["pwm"]))
+        self.var_res = tk.StringVar(value=state["res_tag"])
+        self.var_calib = tk.BooleanVar(value=bool(state["calib_on"]))
+        self.scale_widgets = {}
+
+        head = tk.Frame(self.win)
+        head.pack(fill=tk.X, padx=10, pady=(10, 2))
+        tk.Label(head, text="Setting — Calib per-res",
+                 font=("TkDefaultFont", 11, "bold")).pack(side=tk.LEFT)
+        tk.Label(head, text="(tutup window ini = keluar, seperti Q)").pack(
+            side=tk.LEFT, padx=(8, 0))
+
+        self._add_slider("Focus", self.var_focus, FOCUS_MIN, FOCUS_MAX,
+                         self._on_cam_slider, "focus")
+        self._add_slider("Exposure", self.var_exposure,
+                         EXPOSURE_MIN, EXPOSURE_MAX,
+                         self._on_cam_slider, "exposure")
+        self._add_slider("Contrast", self.var_contrast,
+                         CONTRAST_MIN, CONTRAST_MAX,
+                         self._on_cam_slider, "contrast")
+        self._add_slider("Saturation", self.var_saturation,
+                         SATURATION_MIN, SATURATION_MAX,
+                         self._on_cam_slider, "saturation")
+        self._add_slider("PWM Arduino", self.var_pwm, PWM_MIN, PWM_MAX,
+                         self._on_pwm_slider, "pwm")
+
+        res_row = tk.Frame(self.win)
+        res_row.pack(fill=tk.X, padx=10, pady=4)
+        tk.Label(res_row, text="Resolusi:").pack(side=tk.LEFT)
+        tk.OptionMenu(res_row, self.var_res, *tags,
+                      command=self._on_res).pack(side=tk.LEFT, padx=(6, 0))
+
+        calib_row = tk.Frame(self.win)
+        calib_row.pack(fill=tk.X, padx=10, pady=4)
+        tk.Checkbutton(calib_row,
+                       text="Mode CALIB (ON = calib_<TAG>_NNN.png)",
+                       variable=self.var_calib,
+                       command=self._on_calib).pack(side=tk.LEFT)
+        self.btn_capture = tk.Button(calib_row, text="Capture (Space)",
+                                     command=self._on_capture)
+        self.btn_capture.pack(side=tk.LEFT, padx=(12, 0))
+
+        info = tk.Frame(self.win)
+        info.pack(fill=tk.X, padx=10, pady=(4, 10))
+        tk.Label(info, text="Output: %s" % state["output_dir"]).pack(
+            anchor=tk.W)
+        self.lbl_count = tk.Label(info, text="")
+        self.lbl_count.pack(anchor=tk.W)
+        self._refresh_count()
+
+    def _add_slider(self, label, var, lo, hi, callback, key):
+        """Satu baris slider horizontal. callback(key, value_str)."""
+        frame = tk.Frame(self.win)
+        frame.pack(fill=tk.X, padx=10, pady=2)
+        tk.Label(frame, text=label, width=12, anchor=tk.W).pack(side=tk.LEFT)
+        scale = tk.Scale(frame, variable=var, from_=lo, to=hi,
+                         orient=tk.HORIZONTAL, length=260, showvalue=True,
+                         command=lambda v, k=key: callback(k, v))
+        scale.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.scale_widgets[key] = scale
+
+    def _on_cam_slider(self, key, value):
+        """Slider kamera digeser: update state, debounce apply ke kamera."""
+        if self._syncing:
+            return
+        try:
+            self.state[key] = int(float(value))
+        except (TypeError, ValueError):
+            return
+        self._schedule("_apply_after_id", self._apply_camera_now)
+
+    def _on_pwm_slider(self, key, value):
+        """Slider PWM digeser: update state, debounce kirim ke Arduino."""
+        if self._syncing:
+            return
+        try:
+            self.state["pwm"] = int(float(value))
+        except (TypeError, ValueError):
+            return
+        self._schedule("_pwm_after_id", self._send_pwm_now)
+
+    def _schedule(self, attr, func):
+        """Jadwalkan func 150 ms lagi; batalkan jadwal sebelumnya."""
+        old = getattr(self, attr)
+        if old is not None:
+            try:
+                self.root.after_cancel(old)
+            except tk.TclError:
+                pass
+        try:
+            setattr(self, attr, self.root.after(SLIDER_DEBOUNCE_MS, func))
+        except tk.TclError:
+            setattr(self, attr, None)
+
+    def _apply_camera_now(self):
+        self._apply_after_id = None
+        if self.closed:
+            return
+        try:
+            self._apply_camera()
+        except Exception as exc:
+            print("PERINGATAN: gagal apply setting kamera dari popup: %s"
+                  % exc, flush=True)
+
+    def _send_pwm_now(self):
+        self._pwm_after_id = None
+        if self.closed:
+            return
+        try:
+            self._send_pwm()
+        except Exception as exc:
+            print("PERINGATAN: gagal kirim PWM dari popup: %s" % exc,
+                  flush=True)
+
+    def _on_res(self, tag):
+        """Pilihan resolusi di popup diganti."""
+        if self._syncing:
+            return
+        if tag == self.state["res_tag"]:
+            return
+        self._switch_resolution(tag)
+
+    def _on_calib(self):
+        """Toggle CALIB di popup."""
+        if self._syncing:
+            return
+        self.state["calib_on"] = bool(self.var_calib.get())
+        print("Mode CALIB: %s" % ("ON" if self.state["calib_on"] else "OFF"),
+              flush=True)
+
+    def _on_capture(self):
+        """Tombol Capture di popup: pakai logika tangkap yang sama."""
+        self._capture()
+
+    def _on_close(self):
+        """Tombol X popup: tandai tutup (loop utama keluar dengan rapi)."""
+        self.closed = True
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+
+    def update(self):
+        """Proses event tkinter sekali. Kembalikan False bila popup sudah
+        ditutup / tidak bisa di-update lagi."""
+        if self.closed:
+            return False
+        try:
+            self.root.update_idletasks()
+            self.root.update()
+        except tk.TclError:
+            self.closed = True
+            return False
+        return True
+
+    def sync_from_state(self):
+        """Dorong nilai state (yang mungkin diubah keyboard) ke widget.
+        Hanya set bila berbeda, supaya tidak mengganggu slider yang sedang
+        digeser user."""
+        if self.closed:
+            return
+        self._syncing = True
+        try:
+            pairs = ((self.var_focus, "focus"),
+                     (self.var_exposure, "exposure"),
+                     (self.var_contrast, "contrast"),
+                     (self.var_saturation, "saturation"),
+                     (self.var_pwm, "pwm"))
+            for var, key in pairs:
+                try:
+                    if var.get() != int(self.state[key]):
+                        var.set(int(self.state[key]))
+                except tk.TclError:
+                    self.closed = True
+                    return
+            if self.var_res.get() != self.state["res_tag"]:
+                self.var_res.set(self.state["res_tag"])
+            if self.var_calib.get() != bool(self.state["calib_on"]):
+                self.var_calib.set(bool(self.state["calib_on"]))
+            self._refresh_count()
+        except tk.TclError:
+            self.closed = True
+        finally:
+            self._syncing = False
+
+    def _refresh_count(self):
+        try:
+            self.lbl_count.config(
+                text="Foto ditangkap: %d (res ini: %d)"
+                % (self.state["total"], self.state["per_res"]))
+        except tk.TclError:
+            self.closed = True
+
+    def destroy(self):
+        """Hancurkan window tkinter (tidak pernah melempar)."""
+        for attr in ("_apply_after_id", "_pwm_after_id"):
+            ident = getattr(self, attr, None)
+            if ident is not None:
+                try:
+                    self.root.after_cancel(ident)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
+        self.closed = True
+
+
+def _try_create_popup(state, apply_camera, send_pwm, switch_resolution,
+                      capture):
+    """Buat popup setting tkinter. Kembalikan SettingsPopup atau None bila
+    tkinter tidak ada / window tidak bisa dibuka (lanjut tanpa popup,
+    keyboard saja — tidak pernah crash karena popup)."""
+    if not TK_AVAILABLE:
+        print("PERINGATAN: tkinter tidak tersedia — jalan tanpa popup "
+              "setting (keyboard saja).", flush=True)
+        return None
+    try:
+        return SettingsPopup(state, apply_camera, send_pwm,
+                             switch_resolution, capture)
+    except Exception as exc:
+        print("PERINGATAN: tidak bisa buka popup setting tkinter: %s — "
+              "lanjut tanpa popup (keyboard saja)." % exc, flush=True)
+        return None
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 def build_parser():
@@ -367,6 +662,10 @@ def build_parser():
                "  python calib_per_res.py --resolutions 4K,720 --pwm 192\n"
                "  python calib_per_res.py --output-dir D:/calib_4l --no-arduino\n"
                "  python calib_per_res.py --dry-run   (cek argumen tanpa buka kamera)\n"
+               "  python calib_per_res.py --no-tkinter   (tanpa popup setting)\n"
+               "\nPopup setting tkinter berisi slider Focus/Exposure/Contrast/\n"
+               "Saturation/PWM, pilihan resolusi, toggle CALIB, tombol Capture.\n"
+               "Menutup popup = keluar (seperti Q).\n"
                "\nTombol: SPACE=capture, R=ganti resolusi, C=toggle CALIB,\n"
                "Up/Down atau +/- = PWM Arduino, P=print setting, Q/Esc=keluar.")
     ap.add_argument("--resolutions", default="4K,720",
@@ -396,6 +695,9 @@ def build_parser():
     ap.add_argument("--dry-run", action="store_true",
                     help="hanya validasi argumen + print setting, "
                          "tanpa buka kamera/Arduino")
+    ap.add_argument("--no-tkinter", action="store_true",
+                    help="jalan tanpa popup setting tkinter "
+                         "(keyboard saja, seperti sebelumnya)")
     return ap
 
 
@@ -484,6 +786,7 @@ def main(argv=None):
         "total": 0,
         "per_res": 0,
         "black_frame": False,
+        "last_frame": None,  # frame terakhir (dipakai capture popup)
     }
     print_settings(state)
 
@@ -536,6 +839,74 @@ def main(argv=None):
         readbacks["exposure"], readbacks["contrast"],
         readbacks["saturation"]), flush=True)
 
+    # --- Helper yang dipakai tombol keyboard DAN popup tkinter ---
+    def apply_camera_now():
+        """Apply state focus/exposure/contrast/saturation ke kamera
+        (dipakai slider popup)."""
+        rb = apply_camera_settings(cam, state["focus"], state["exposure"],
+                                   state["contrast"], state["saturation"])
+        print("Kamera: focus=%s exp=%s contrast=%s sat=%s" % (
+            rb["focus"], rb["exposure"], rb["contrast"],
+            rb["saturation"]), flush=True)
+
+    def switch_resolution_by_tag(tag):
+        """Ganti resolusi ke tag (mis. '720'). Dipakai tombol R DAN
+        OptionMenu popup. Kembalikan True bila berhasil."""
+        target = None
+        for i, (w, h, t) in enumerate(res_list):
+            if t == tag:
+                target = (i, w, h, t)
+                break
+        if target is None:
+            print("PERINGATAN: resolusi tidak dikenal: %r" % tag, flush=True)
+            return False
+        new_idx, nw, nh, ntag = target
+        if ntag == state["res_tag"]:
+            return True
+        prev_w, prev_h, prev_tag = (state["res_w"], state["res_h"],
+                                    state["res_tag"])
+        ok2, w2, h2 = set_camera_resolution(cam, nw, nh)
+        if not ok2:
+            print("PERINGATAN: kamera menolak resolusi %s (%dx%d), "
+                  "aktual %dx%d — tetap di %s." % (
+                      ntag, nw, nh, w2, h2, prev_tag), flush=True)
+            set_camera_resolution(cam, prev_w, prev_h)
+            apply_camera_settings(cam, state["focus"], state["exposure"],
+                                  state["contrast"], state["saturation"])
+            return False
+        state["res_idx"] = new_idx
+        state["res_w"], state["res_h"], state["res_tag"] = nw, nh, ntag
+        state["per_res"] = 0
+        apply_camera_settings(cam, state["focus"], state["exposure"],
+                              state["contrast"], state["saturation"])
+        print("Resolusi -> %s (%dx%d)" % (ntag, nw, nh), flush=True)
+        return True
+
+    def capture_now():
+        """Tangkap satu foto (dipakai tombol Space DAN tombol popup).
+        Kembalikan True bila tersimpan."""
+        prefix = "calib" if state["calib_on"] else "shot"
+        try:
+            ok_f, fresh = cam.read()
+            shot = (fresh if (ok_f and fresh is not None)
+                    else state.get("last_frame"))
+            if shot is None:
+                print("GAGAL capture: tidak ada frame.", flush=True)
+                return False
+            path, _n = capture_filename(output_dir, prefix,
+                                        state["res_tag"])
+            if cv2.imwrite(path, shot):
+                state["total"] += 1
+                state["per_res"] += 1
+                print("Tersimpan: %s (%dx%d, %s)" % (
+                    path, shot.shape[1], shot.shape[0], prefix), flush=True)
+                return True
+            print("GAGAL simpan: %s" % path, flush=True)
+            return False
+        except Exception as exc:
+            print("GAGAL capture: %s" % exc, flush=True)
+            return False
+
     # --- Jendela preview + tombol CALIB ---
     window = "Calib per-res — SPACE=capture, R=resolusi, C=CALIB, Q=keluar"
     cv2.namedWindow(window, cv2.WINDOW_NORMAL)
@@ -549,11 +920,23 @@ def main(argv=None):
 
     cv2.setMouseCallback(window, on_mouse)
 
+    # --- Popup setting tkinter (opsional; tutup popup = keluar rapi) ---
+    popup = None
+    if not args.no_tkinter:
+        popup = _try_create_popup(
+            state, apply_camera_now,
+            lambda: _send_pwm(lamp, state),
+            switch_resolution_by_tag, capture_now)
+        if popup is not None:
+            print("Popup setting tkinter terbuka "
+                  "(tutup window itu = keluar).", flush=True)
+    else:
+        print("Tanpa popup setting (--no-tkinter).", flush=True)
+
     print()
     print("Preview jalan. SPACE=capture, R=ganti resolusi, C/klik=CALIB, "
           "+/-=PWM, P=print, Q=keluar.", flush=True)
 
-    last_frame = None
     try:
         while True:
             try:
@@ -563,9 +946,13 @@ def main(argv=None):
                 ok, frame = False, None
             if not ok or frame is None:
                 # Jangan crash karena satu frame gagal; coba lagi.
+                # Popup tetap diproses supaya bisa ditutup untuk keluar.
                 time.sleep(0.05)
+                if popup is not None and not popup.update():
+                    print("Popup setting ditutup — keluar.", flush=True)
+                    break
                 continue
-            last_frame = frame
+            state["last_frame"] = frame
             try:
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                 state["black_frame"] = float(gray.mean()) < BLACK_GRAY_MEAN
@@ -591,46 +978,11 @@ def main(argv=None):
                 print("Mode CALIB: %s" % ("ON" if state["calib_on"] else "OFF"),
                       flush=True)
             elif key in (ord("r"), ord("R")):  # ganti resolusi
-                prev_idx = state["res_idx"]
-                prev_w, prev_h, prev_tag = res_list[prev_idx]
-                new_idx = (prev_idx + 1) % len(res_list)
-                nw, nh, ntag = res_list[new_idx]
-                ok2, w2, h2 = set_camera_resolution(cam, nw, nh)
-                if not ok2:
-                    print("PERINGATAN: kamera menolak resolusi %s (%dx%d), "
-                          "aktual %dx%d — tetap di %s." % (
-                              ntag, nw, nh, w2, h2, prev_tag), flush=True)
-                    # Kembalikan resolusi sebelumnya.
-                    set_camera_resolution(cam, prev_w, prev_h)
-                    apply_camera_settings(cam, focus, exposure, contrast,
-                                          saturation)
-                    continue
-                state["res_idx"] = new_idx
-                state["res_w"], state["res_h"], state["res_tag"] = nw, nh, ntag
-                state["per_res"] = 0
-                apply_camera_settings(cam, focus, exposure, contrast,
-                                      saturation)
-                print("Resolusi -> %s (%dx%d)" % (ntag, nw, nh), flush=True)
-            elif key == 32:  # SPACE = capture
-                prefix = "calib" if state["calib_on"] else "shot"
-                try:
-                    ok_f, fresh = cam.read()
-                    shot = fresh if (ok_f and fresh is not None) else last_frame
-                    if shot is None:
-                        print("GAGAL capture: tidak ada frame.", flush=True)
-                        continue
-                    path, n = capture_filename(output_dir, prefix,
-                                               state["res_tag"])
-                    if cv2.imwrite(path, shot):
-                        state["total"] += 1
-                        state["per_res"] += 1
-                        print("Tersimpan: %s (%dx%d, %s)" % (
-                            path, shot.shape[1], shot.shape[0], prefix),
-                            flush=True)
-                    else:
-                        print("GAGAL simpan: %s" % path, flush=True)
-                except Exception as exc:
-                    print("GAGAL capture: %s" % exc, flush=True)
+                next_tag = res_list[(state["res_idx"] + 1)
+                                    % len(res_list)][2]
+                switch_resolution_by_tag(next_tag)
+            elif key == 32:  # SPACE = capture (sama dengan tombol popup)
+                capture_now()
             elif key in (82, ord("+"), ord("=")):  # Up / +
                 state["pwm"] = min(255, state["pwm"] + PWM_STEP)
                 _send_pwm(lamp, state)
@@ -639,7 +991,15 @@ def main(argv=None):
                 _send_pwm(lamp, state)
             elif key in (ord("p"), ord("P")):  # print setting
                 print_settings(state)
+            # Popup tkinter: proses event + sinkronkan nilai keyboard.
+            if popup is not None:
+                popup.sync_from_state()
+                if not popup.update():
+                    print("Popup setting ditutup — keluar.", flush=True)
+                    break
     finally:
+        if popup is not None:
+            popup.destroy()
         try:
             cam.release()
         except Exception:
