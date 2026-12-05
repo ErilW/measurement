@@ -1263,7 +1263,7 @@ def resolve_output_path(output, overwrite):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        description="Ukur EDA per foto per lubang (11 lubang x 24 varian "
+        description="Ukur EDA per foto per lubang (11 lubang x 30 varian "
                     "metode) dari folder foto plat. Satu baris per "
                     "(foto, lubang). GT VMS hanya untuk skor.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
