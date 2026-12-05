@@ -12,15 +12,22 @@
 """Adaptive camera-parameter sweep + fast measurement untuk rig skripsi Eril.
 
 Rig: webcam UGREEN 4K memotret plat baja 11 lubang dari tinggi 10L,
-lampu backlight tetap 24V. Tujuan: sweep parameter kamera secara adaptif
-untuk menemukan kondisi pengukuran yang paling bagus.
+lampu backlight 24V yang BISA DIREDUPKAN lewat Arduino (PWM 0-255,
+serial COM6 — sweep v2, 5 Des 2026). Tujuan: sweep parameter kamera
+dan kecerahan lampu secara adaptif untuk menemukan kondisi pengukuran
+yang paling bagus.
 
-Parameter yang diubah: exposure, focus, saturation, contrast.
-Brightness DIKUNCI (tidak bisa di-set lewat cv2). Zoom tetap 0.
+Parameter yang diubah: brightness (PWM lampu via Arduino), exposure,
+focus, saturation, contrast.
+Saturation DIKUNCI 0 dan contrast DIKUNCI 33 (default) — EDA v1
+membuktikan keduanya TIDAK berpengaruh (r ~ 0); CLI --saturation /
+--contrast hanya override darurat. Brightness (PWM) adalah dimensi
+BARU v2: lampu di-set per level PWM lewat serial Arduino, ditunggu
+0,5 detik sampai stabil, baru difoto.
 Resolusi JUGA parameter kamera (seperti exposure/focus/saturation/
 contrast) DAN loop terluar sweep: untuk tiap resolusi terpilih, kamera
-di-set lebar/tingginya sekali, diverifikasi, lalu sweep sat x contrast
-x exposure x focus penuh dijalankan di dalam resolusi itu.
+di-set lebar/tingginya sekali, diverifikasi, lalu sweep brightness x
+sat x contrast x exposure x focus penuh dijalankan di dalam resolusi itu.
 
 Ground truth = VMS (SmartScope PT XYZ). GT dipakai HANYA untuk penilaian
 (bias / lolos) SETELAH pengukuran selesai, TIDAK PERNAH untuk mengoreksi
@@ -37,6 +44,7 @@ di kolom sharpness_source.
 
 Struktur sweep (luar ke dalam):
     resolusi (4K -> 2K -> 1080 -> 720, sesuai pilihan) ->
+    brightness (PWM lampu via Arduino, default 8 level) ->
     saturation x contrast -> exposure (-1 turun sampai -9) -> focus
     (peak-find adaptif: mulai dari tengah, jalan naik lalu turun,
     berhenti setelah 2 langkah berturut-turut yang ketajamannya
@@ -53,17 +61,23 @@ keputusan berhenti (lihat aturan mengikat di atas file).
 
 Setiap setting difoto --repeats kali (default 2); ulangan ke-r ditandai
 _r{r} di nama file dan kolom repeat di log. Nama file:
-{n}_{RES}_f{focus}_c{contrast}_s{sat}_e{exposure}_r{rep}.png, misal
-12_2K_f450_c33_s0_e-6_r1.png. File TANPA tag resolusi dianggap 4K
-(kompatibel mundur: foto lama 4K tidak perlu diganti nama). Log
-sweep_log.csv punya kolom `resolution` per baris; kunci resume mencakup
-resolusi, jadi setting 4K yang sudah tercatat tidak difoto ulang saat
-menjalankan resolusi lain, dan sebaliknya. Opsi --shuffle mengacak urutan
-kombinasi (saturation, contrast) dengan seed tetap (default 20261205);
-urutan exposure di dalam satu kombinasi tetap turun -1..-9 karena aturan
-berhenti adaptif bergantung pada urutan itu. Pilihan resolusi:
---resolutions (misal --resolutions 2K,720) atau daftar RESOLUTIONS di
-config; tanpa argumen = semua empat resolusi (mode all-in).
+{n}_{RES}_f{focus}_c{contrast}_s{sat}_e{exposure}_b{pwm}_r{rep}.png, misal
+12_2K_f450_c33_s0_e-6_b128_r1.png (b128 = PWM lampu 128; file LAMA tanpa
+tag _b berarti lampu 24V penuh tanpa kontrol PWM). File TANPA tag resolusi
+dianggap 4K (kompatibel mundur: foto lama 4K tidak perlu diganti nama).
+Log sweep_log.csv punya kolom `resolution` dan `brightness` per baris;
+kunci resume mencakup resolusi DAN brightness, jadi setting 4K yang sudah
+tercatat tidak difoto ulang saat menjalankan resolusi lain, dan sebaliknya,
+dan level PWM yang sudah tercatat tidak difoto ulang. Opsi --shuffle
+mengacak urutan kombinasi (saturation, contrast) dengan seed tetap
+(default 20261205); urutan exposure di dalam satu kombinasi tetap turun
+-1..-9 karena aturan berhenti adaptif bergantung pada urutan itu. Pilihan
+resolusi: --resolutions (misal --resolutions 2K,720) atau daftar RESOLUTIONS
+di config; tanpa argumen = semua empat resolusi (mode all-in). Pilihan
+brightness: --brightness-levels (misal --brightness-levels 64,128,255);
+tanpa argumen = 8 level default PWM_LEVELS. --no-arduino melewati kontrol
+lampu (lampu 24V penuh, nama file tanpa tag _b, kolom brightness kosong)
+— hanya untuk testing tanpa Arduino.
 
 RESUME (penting, run 4K Eril 5 Des 02:07 — 412 foto, di-stop Ctrl+C):
 log dir baru dibuat per run (D:/logs/time_HHMM/), jadi untuk MELANJUTKAN
@@ -88,18 +102,20 @@ MODE ALL-IN (default): menjalankan script TANPA argumen sama sekali
 langsung menjalankan sweep FULL dengan semua nilai default dari konstanta
 di atas script — tidak perlu setting satu-satu dulu. Yang dijalankan:
 semua empat resolusi [(3840,2160,"4K"), (2560,1440,"2K"),
-(1920,1080,"1080"), (1280,720,"720")], semua kombinasi saturation
-[0, 255] x contrast [33, 255], semua exposure
--1 turun sampai -9 (berhenti adaptif per kombinasi setelah 2 exposure
-jelek berturut-turut: deteksi gagal / gray < 10 — TANPA GT), focus
-peak-find adaptif per exposure (mulai dari 450, ketajaman diukur di ROI
-plat/lubang), setiap setting difoto 2 kali (--repeats 2), fast measure
-MIC RAW per foto, output ke D:/captures +
+(1920,1080,"1080"), (1280,720,"720")], 8 level brightness PWM
+[16, 32, 64, 96, 128, 160, 192, 255] lewat Arduino COM6 (baud 9600),
+saturation [0] x contrast [33] (dikunci — EDA v1 membuktikan tidak
+berpengaruh), semua exposure -1 turun sampai -9 (berhenti adaptif per
+kombinasi setelah 2 exposure jelek berturut-turut: deteksi gagal /
+gray < 10 — TANPA GT), focus peak-find adaptif per exposure (mulai dari
+450, ketajaman diukur di ROI plat/lubang), setiap setting difoto 2 kali
+(--repeats 2), fast measure MIC RAW per foto, output ke D:/captures +
 D:/logs/time_{HHMM}/ (fallback C:/Users/NPC/Documents/skripsi/captures/
 new_test bila D: tidak bisa ditulis), resume-safe, log CSV incremental.
 Argumen CLI (--photo-dir, --log-dir, --max-photos, --dry-run,
 --exposure-start, --focus-center, --repeats, --shuffle, --shuffle-seed,
---resolutions)
+--resolutions, --brightness-levels, --arduino-port, --arduino-baud,
+--no-arduino, --saturation, --contrast)
 HANYA override nilai default itu.
 """
 import argparse
@@ -209,8 +225,28 @@ FOCUS_SHARPNESS_FLOOR = 3.0
 # unit, misal 440-490), tapi jauh dari full scan 0..1000.
 FOCUS_MAX_STEPS_PER_DIR = 25
 
-SAT_VALUES = [0, 255]
-CONTRAST_VALUES = [33, 255]
+SAT_VALUES = [0]
+CONTRAST_VALUES = [33]
+# Saturation 0 + contrast 33 DIKUNCI sebagai default (EDA v1, 5 Des 2026):
+# saturation dan contrast TIDAK berpengaruh pada bias (r ~ 0, koefisien
+# ~0,000 di model terkontrol). Daftar lama [0, 255] / [33, 255] hanya
+# membuang waktu (4x foto untuk nol informasi). Override darurat lewat
+# CLI --saturation / --contrast (mis. --saturation 0,255).
+
+# BRIGHTNESS — dimensi BARU sweep v2 (Eril, 5 Des 2026): kecerahan lampu
+# backlight 24V diatur lewat Arduino (PWM 0-255, serial COM6, baud 9600
+# — SAMA dengan sketch Arduino Eril: Serial.begin(9600), terima angka
+# 0-255 + newline, analogWrite(9, nilai)). Level default 8 nilai,
+# merentang gelap-terang (16 nyaris mati, 255 penuh). Level-level ini
+# dipilih supaya rantai PWM -> gray_crop -> focus -> tepi -> error bisa
+# dipetakan (target gray_crop 5-10 dari EDA v1 ada di sekitar PWM
+# menengah, bukan di ujung). Override lewat --brightness-levels.
+PWM_LEVELS = [16, 32, 64, 96, 128, 160, 192, 255]
+ARDUINO_PORT = "COM6"
+ARDUINO_BAUD = 9600
+# Jeda setelah kirim PWM sebelum difoto: lampu + kamera butuh waktu
+# stabil di kecerahan baru (diuji Eril: 0,5 detik cukup).
+ARDUINO_SETTLE_SECONDS = 0.5
 
 # Ambang "exposure jelek" (lihat aturan berhenti di docstring).
 # TANPA GT: hanya deteksi gagal atau gray mean < BAD_EXPOSURE_GRAY.
@@ -230,6 +266,85 @@ FALLBACK_LOG_DIR = "C:/Users/NPC/Documents/skripsi/captures/new_test_logs"
 DISCARD_FRAMES = 5
 SETTLE_SECONDS = 0.3
 CAPTURE_RETRIES = 3
+
+
+class ArduinoError(Exception):
+    """Error komunikasi Arduino (port tidak bisa dibuka / tulis gagal)."""
+
+
+class ArduinoLamp:
+    """Kontrol lampu backlight 24V lewat Arduino (serial, PWM 0-255).
+
+    Protokol (SAMA dengan sketch Arduino Eril): kirim angka PWM 0-255
+    + newline; sketch membaca dengan readStringUntil('\\n') lalu
+    analogWrite(9, nilai). Baud HARUS sama dengan Serial.begin() di
+    sketch (default 9600 — sketch Eril pakai 9600).
+
+    Aturan gagal (mengikat): bila port tidak bisa dibuka, open() MELEMPAR
+    ArduinoError — pemanggil HARUS berhenti, JANGAN sweep dengan lampu
+    nyangkut di satu brightness tanpa ketahuan. Begitu juga bila tulis
+    gagal di tengah sweep: set_pwm() melempar, sweep berhenti bersih.
+    pyserial di-import di dalam open() supaya --dry-run dan --no-arduino
+    tetap jalan di laptop yang belum pasang pyserial (pip install
+    pyserial)."""
+
+    def __init__(self, port=ARDUINO_PORT, baud=ARDUINO_BAUD,
+                 settle_seconds=ARDUINO_SETTLE_SECONDS):
+        self.port = port
+        self.baud = baud
+        self.settle_seconds = settle_seconds
+        self.ser = None
+        self.current = None
+
+    def open(self):
+        """Buka port serial. Lempar ArduinoError bila pyserial tidak ada
+        atau port tidak bisa dibuka."""
+        try:
+            import serial
+        except ImportError:
+            raise ArduinoError(
+                "pyserial tidak terpasang — pasang dulu: pip install pyserial")
+        try:
+            self.ser = serial.Serial(self.port, self.baud, timeout=1)
+        except Exception as exc:
+            raise ArduinoError(
+                "tidak bisa buka port Arduino %s (baud %d): %s — cek kabel "
+                "USB, cek port di Device Manager (COM berapa), dan pastikan "
+                "tidak ada program lain (Serial Monitor / Arduino IDE) yang "
+                "memakai port itu" % (self.port, self.baud, exc))
+        # Arduino reset saat port serial dibuka; beri waktu boot sebelum
+        # perintah pertama dikirim.
+        time.sleep(2.0)
+        self.current = None
+
+    def set_pwm(self, level):
+        """Kirim PWM 0-255 + newline, tunggu lampu settle. Lempar
+        ArduinoError bila tulis gagal. Level yang sama tidak dikirim
+        ulang (hemat waktu + hindari kedip)."""
+        level = int(level)
+        if not 0 <= level <= 255:
+            raise ArduinoError("PWM di luar 0-255: %r" % level)
+        if self.ser is None:
+            raise ArduinoError("port Arduino belum dibuka (panggil open() dulu)")
+        if self.current == level:
+            return
+        try:
+            self.ser.write(("%d\n" % level).encode("ascii"))
+            self.ser.flush()
+        except Exception as exc:
+            raise ArduinoError("gagal kirim PWM %d ke %s: %s"
+                               % (level, self.port, exc))
+        self.current = level
+        time.sleep(self.settle_seconds)
+
+    def close(self):
+        """Tutup port serial (tidak pernah melempar)."""
+        try:
+            if self.ser is not None:
+                self.ser.close()
+        except Exception:
+            pass
+        self.ser = None
 
 
 def tol(gt):
@@ -789,7 +904,7 @@ def fast_measure(frame, mmpp):
 # INFRA SWEEP — root, nama file, resume, logging
 # ===========================================================================
 LOG_COLUMNS = ["timestamp", "n", "resolution", "photo_file", "repeat", "sat", "contrast",
-               "exposure", "exposure_readback", "focus", "focus_readback",
+               "exposure", "exposure_readback", "brightness", "focus", "focus_readback",
                "sat_readback", "contrast_readback", "gray", "sharpness_roi",
                "sharpness_frame", "sharpness_source", "detected",
                "n_holes", "bias", "lolos", "per_hole_bias_json", "error"]
@@ -847,18 +962,21 @@ def next_photo_index(photo_dir):
     return best + 1
 
 
-def photo_filename(n, res_tag, focus, contrast, sat, exposure, rep=1):
-    """{n}_{RES}_f{focus}_c{contrast}_s{sat}_e{exposure}_r{rep}.png —
-    misal 12_2K_f450_c33_s0_e-6_r1.png. Tidak pernah menimpa foto yang
-    sudah ada (panggil unique_photo_path). File lama TANPA tag resolusi
-    dianggap 4K (kompatibel mundur)."""
-    return "%d_%s_f%d_c%d_s%d_e%d_r%d.png" % (n, res_tag, focus, contrast, sat, exposure, rep)
+def photo_filename(n, res_tag, focus, contrast, sat, exposure, brightness=None, rep=1):
+    """{n}_{RES}_f{focus}_c{contrast}_s{sat}_e{exposure}_b{pwm}_r{rep}.png —
+    misal 12_2K_f450_c33_s0_e-6_b128_r1.png. brightness=None (tanpa Arduino /
+    foto v1) -> tanpa tag _b, format v1: 12_2K_f450_c33_s0_e-6_r1.png.
+    Tidak pernah menimpa foto yang sudah ada (panggil unique_photo_path).
+    File lama TANPA tag resolusi dianggap 4K (kompatibel mundur)."""
+    if brightness is None:
+        return "%d_%s_f%d_c%d_s%d_e%d_r%d.png" % (n, res_tag, focus, contrast, sat, exposure, rep)
+    return "%d_%s_f%d_c%d_s%d_e%d_b%d_r%d.png" % (n, res_tag, focus, contrast, sat, exposure, brightness, rep)
 
 
-def unique_photo_path(photo_dir, n, res_tag, focus, contrast, sat, exposure, rep=1):
+def unique_photo_path(photo_dir, n, res_tag, focus, contrast, sat, exposure, brightness=None, rep=1):
     """Path foto yang dijamin belum ada; n dinaikkan sampai bebas."""
     while True:
-        name = photo_filename(n, res_tag, focus, contrast, sat, exposure, rep)
+        name = photo_filename(n, res_tag, focus, contrast, sat, exposure, brightness, rep)
         path = os.path.join(photo_dir, name)
         if not os.path.exists(path):
             return path, name, n
@@ -896,15 +1014,21 @@ def parse_resolutions(value):
 def load_logged(log_csv_path):
     """Baca sweep_log.csv yang sudah ada -> dict kunci setting -> baris.
 
-    Kunci = (resolution, sat, contrast, exposure, focus, repeat) —
-    resolusi MASUK kunci resume, jadi setting 4K yang sudah tercatat
-    tidak difoto ulang saat menjalankan resolusi lain, dan sebaliknya.
+    Kunci = (resolution, brightness, sat, contrast, exposure, focus, repeat) —
+    resolusi DAN brightness MASUK kunci resume, jadi setting 4K yang sudah
+    tercatat tidak difoto ulang saat menjalankan resolusi lain, dan
+    sebaliknya, dan level PWM yang sudah tercatat tidak difoto ulang.
     Baris / log lama TANPA kolom resolution (dan file foto lama tanpa
-    tag resolusi) dianggap 4K. Hanya baris yang punya photo_file (foto
-    benar-benar tersimpan) yang dianggap sudah dikerjakan — baris gagal
-    capture TIDAK di-skip saat resume (boleh dicoba lagi). Log lama
-    tanpa kolom repeat / sharpness_roi tetap dibaca: repeat dianggap 1,
-    sharpness_roi diambil dari kolom sharpness lama bila ada."""
+    tag resolusi) dianggap 4K; baris TANPA kolom brightness (log v1 /
+    foto tanpa tag _b) dianggap brightness=None (lampu 24V penuh tanpa
+    kontrol PWM) — kunci None TIDAK PERNAH sama dengan kunci PWM angka,
+    jadi sweep v2 tidak meng-skip foto v1 sebagai "sudah dikerjakan" di
+    level PWM tertentu (kondisi lampunya memang beda). Hanya baris yang
+    punya photo_file (foto benar-benar tersimpan) yang dianggap sudah
+    dikerjakan — baris gagal capture TIDAK di-skip saat resume (boleh
+    dicoba lagi). Log lama tanpa kolom repeat / sharpness_roi tetap
+    dibaca: repeat dianggap 1, sharpness_roi diambil dari kolom
+    sharpness lama bila ada."""
     logged = {}
     try:
         if not os.path.exists(log_csv_path):
@@ -920,7 +1044,10 @@ def load_logged(log_csv_path):
                         # Tag asing di log lama: tetap dibaca sebagai 4K
                         # supaya tidak crash; foto aslinya tetap aman.
                         res_tag = "4K"
-                    key = (res_tag, int(float(row["sat"])), int(float(row["contrast"])),
+                    bri_raw = row.get("brightness")
+                    brightness = (int(float(bri_raw)) if bri_raw not in (None, "")
+                                  else None)
+                    key = (res_tag, brightness, int(float(row["sat"])), int(float(row["contrast"])),
                            int(float(row["exposure"])), int(float(row["focus"])), rep)
                     if row.get("sharpness_roi") not in (None, ""):
                         sharp_roi = float(row["sharpness_roi"])
@@ -934,9 +1061,10 @@ def load_logged(log_csv_path):
                         sharp_frame = sharp_roi
                     logged[key] = {
                         "resolution": key[0],
-                        "sat": key[1], "contrast": key[2],
-                        "exposure": key[3], "focus": key[4],
-                        "repeat": key[5],
+                        "brightness": key[1],
+                        "sat": key[2], "contrast": key[3],
+                        "exposure": key[4], "focus": key[5],
+                        "repeat": key[6],
                         "sharpness_roi": sharp_roi,
                         "sharpness_frame": sharp_frame,
                         "sharpness_source": row.get("sharpness_source") or "",
@@ -962,25 +1090,29 @@ class RunLog:
         self.log_dir = log_dir
         self.csv_path = os.path.join(log_dir, "sweep_log.csv")
         self.txt_path = os.path.join(log_dir, "run_log.txt")
-        # Migrasi header log lama (tanpa kolom resolution): tulis ulang
-        # file yang sama dengan header baru, baris lama diberi
-        # resolution="4K" (file foto lama tanpa tag memang 4K). Tanpa ini,
-        # baris baru (23 kolom) akan bergeser terhadap header lama (22
-        # kolom) dan merusak pembacaan resume. Hanya file log yang
-        # ditulis ulang — foto tidak pernah disentuh.
+        # Migrasi header log lama (tanpa kolom resolution / brightness):
+        # tulis ulang file yang sama dengan header baru, baris lama diberi
+        # resolution="4K" (file foto lama tanpa tag memang 4K) dan
+        # brightness="" (log v1 tidak mencatat PWM — lampunya 24V penuh).
+        # HANYA kolom yang memang tidak ada yang diberi default; kolom
+        # yang sudah ada dibiarkan apa adanya. Tanpa ini, baris baru
+        # (24 kolom) akan bergeser terhadap header lama dan merusak
+        # pembacaan resume. Hanya file log yang ditulis ulang — foto
+        # tidak pernah disentuh.
         try:
             if os.path.exists(self.csv_path) and os.path.getsize(self.csv_path) > 0:
                 with open(self.csv_path, "r", newline="", encoding="utf-8") as f:
                     reader = csv.DictReader(f)
                     old_rows = list(reader)
                     old_fields = reader.fieldnames or []
-                if "resolution" not in old_fields:
+                if "resolution" not in old_fields or "brightness" not in old_fields:
                     with open(self.csv_path, "w", newline="", encoding="utf-8") as f:
                         w = csv.DictWriter(f, fieldnames=LOG_COLUMNS)
                         w.writeheader()
                         for r in old_rows:
                             clean = {c: (r.get(c) or "") for c in LOG_COLUMNS}
-                            clean["resolution"] = "4K"
+                            if "resolution" not in old_fields:
+                                clean["resolution"] = "4K"
                             w.writerow(clean)
         except OSError:
             pass
@@ -1116,12 +1248,18 @@ def capture_frame(cam, sat, contrast, exposure, focus, width=FRAME_WIDTH,
 class Sweeper:
     """Satu run sweep: pegang kamera, log, hitungan, dan aturan berhenti."""
 
-    def __init__(self, cam, photo_dir, runlog, logged, max_photos):
+    def __init__(self, cam, photo_dir, runlog, logged, max_photos, arduino=None):
         self.cam = cam
         self.photo_dir = photo_dir
         self.runlog = runlog
         self.logged = logged  # kunci setting -> hasil lama (resume)
         self.max_photos = max_photos
+        self.arduino = arduino  # ArduinoLamp atau None (--no-arduino)
+        # Brightness aktif saat ini (PWM 0-255, atau None bila lampu tidak
+        # dikontrol). Di-set oleh run() lewat set_brightness() sebelum
+        # sweep di satu level PWM dimulai; measure_combo memakainya untuk
+        # kunci resume, nama file, dan kolom log.
+        self.brightness = None
         self.photos_taken = 0
         self.next_n = next_photo_index(photo_dir)
         self.results = []  # semua hasil (lama + baru), untuk summary
@@ -1149,17 +1287,36 @@ class Sweeper:
                              "resolusi ini dilewati." % (res_tag, width, height, w, h))
         return ok
 
+    def set_brightness(self, pwm):
+        """Set lampu ke satu level PWM (loop brightness). Tanpa Arduino
+        (pwm None) -> brightness dicatat None, lampu dibiarkan apa adanya
+        (24V penuh). ArduinoError DIBIARKAN naik ke run() — run()
+        menghentikan sweep bersih, JANGAN sweep dengan lampu nyangkut di
+        level yang salah tanpa ketahuan."""
+        if pwm is None:
+            self.brightness = None
+            return
+        if self.arduino is None:
+            self.brightness = None
+            return
+        self.arduino.set_pwm(pwm)
+        self.brightness = pwm
+        self.runlog.line("Brightness PWM %d di-set (Arduino %s)."
+                         % (pwm, self.arduino.port))
+
     # -- satu kombinasi setting -------------------------------------------
     def measure_combo(self, sat, contrast, exposure, focus, rep=1):
         """Ukur satu kombinasi (ulangan ke-rep) di resolusi aktif.
         Kembalikan dict hasil (selalu, kecuali cap tercapai -> lempar
         CapReached). Kombinasi yang sudah ada di log (resume) dipakai
-        ulang tanpa motret lagi. Kunci resume mencakup resolusi."""
-        key = (self.resolution, sat, contrast, exposure, focus, rep)
+        ulang tanpa motret lagi. Kunci resume mencakup resolusi DAN
+        brightness."""
+        key = (self.resolution, self.brightness, sat, contrast, exposure, focus, rep)
         if key in self.logged:
             res = dict(self.logged[key])
             res["resumed"] = True
             res["resolution"] = self.resolution
+            res["brightness"] = self.brightness
             res["sat"], res["contrast"] = sat, contrast
             res["exposure"], res["focus"] = exposure, focus
             res["repeat"] = rep
@@ -1171,7 +1328,8 @@ class Sweeper:
         row = {"timestamp": stamp, "n": "", "resolution": self.resolution,
                "photo_file": "", "repeat": rep,
                "sat": sat, "contrast": contrast, "exposure": exposure,
-               "exposure_readback": "", "focus": focus, "focus_readback": "",
+               "exposure_readback": "", "brightness": self.brightness,
+               "focus": focus, "focus_readback": "",
                "sat_readback": "", "contrast_readback": "", "gray": "",
                "sharpness_roi": "", "sharpness_frame": "",
                "sharpness_source": "", "detected": False, "n_holes": 0,
@@ -1188,9 +1346,10 @@ class Sweeper:
                 row["error"] = cap_err or "capture gagal"
                 self.error_count += 1
                 self.runlog.write_row(row)
-                self.runlog.line("CAPTURE GAGAL res=%s sat=%d c=%d e=%d f=%d r=%d: %s"
-                                 % (self.resolution, sat, contrast, exposure, focus, rep, row["error"]))
+                self.runlog.line("CAPTURE GAGAL res=%s b=%s sat=%d c=%d e=%d f=%d r=%d: %s"
+                                 % (self.resolution, self.brightness, sat, contrast, exposure, focus, rep, row["error"]))
                 res = {"resolution": self.resolution,
+                       "brightness": self.brightness,
                        "sat": sat, "contrast": contrast, "exposure": exposure,
                        "focus": focus, "repeat": rep,
                        "sharpness_roi": 0.0, "sharpness_frame": 0.0,
@@ -1214,7 +1373,7 @@ class Sweeper:
             try:
                 path, name, n_used = unique_photo_path(
                     self.photo_dir, self.next_n, self.resolution,
-                    focus, contrast, sat, exposure, rep)
+                    focus, contrast, sat, exposure, self.brightness, rep)
                 ok_save = cv2.imwrite(path, frame)
                 if ok_save:
                     self.next_n = n_used + 1
@@ -1239,6 +1398,7 @@ class Sweeper:
             if row["error"]:
                 self.error_count += 1
             res = {"resolution": self.resolution,
+                   "brightness": self.brightness,
                    "sat": sat, "contrast": contrast, "exposure": exposure,
                    "focus": focus, "repeat": rep,
                    "sharpness_roi": meas["sharpness_roi"],
@@ -1250,8 +1410,9 @@ class Sweeper:
                    "error": row["error"] or None,
                    "photo_file": row["photo_file"], "resumed": False}
             self.runlog.write_row(row)
-            self.runlog.line("%s gray=%.1f sharp_roi=%.1f sharp_frame=%.1f det=%s n=%d bias=%s lolos=%d/11%s"
+            self.runlog.line("%s b=%s gray=%.1f sharp_roi=%.1f sharp_frame=%.1f det=%s n=%d bias=%s lolos=%d/11%s"
                              % (row["photo_file"] or "(tanpa foto)",
+                                self.brightness,
                                 meas["gray"], meas["sharpness_roi"],
                                 meas["sharpness_frame"], meas["detected"],
                                 meas["n_holes"],
@@ -1260,6 +1421,7 @@ class Sweeper:
                                 (" ERR " + row["error"]) if row["error"] else ""))
             if row["photo_file"]:
                 self.logged[key] = {"resolution": self.resolution,
+                                    "brightness": self.brightness,
                                     "sharpness_roi": meas["sharpness_roi"],
                                     "sharpness_frame": meas["sharpness_frame"],
                                     "sharpness_source": meas.get("sharpness_source") or "",
@@ -1282,9 +1444,10 @@ class Sweeper:
                 self.runlog.write_row(row)
             except Exception:
                 pass
-            self.runlog.line("COMBO GAGAL res=%s sat=%d c=%d e=%d f=%d r=%d: %s"
-                             % (self.resolution, sat, contrast, exposure, focus, rep, row["error"]))
+            self.runlog.line("COMBO GAGAL res=%s b=%s sat=%d c=%d e=%d f=%d r=%d: %s"
+                             % (self.resolution, self.brightness, sat, contrast, exposure, focus, rep, row["error"]))
             res = {"resolution": self.resolution,
+                   "brightness": self.brightness,
                    "sat": sat, "contrast": contrast, "exposure": exposure,
                    "focus": focus, "repeat": rep,
                    "sharpness_roi": 0.0, "sharpness_frame": 0.0,
@@ -1328,9 +1491,9 @@ class Sweeper:
             # Tidak ada sinyal tepi yang bisa dicari di exposure ini
             # (foto terlalu gelap): jangan buang foto untuk focus walk.
             self.runlog.line(
-                "FOCUS WALK DILEWATI res=%s e=%d: sharp tengah %.1f < lantai %.1f "
+                "FOCUS WALK DILEWATI res=%s b=%s e=%d: sharp tengah %.1f < lantai %.1f "
                 "(foto terlalu gelap, focus tidak bisa dicari)"
-                % (self.resolution, exposure, center_sharp, FOCUS_SHARPNESS_FLOOR))
+                % (self.resolution, self.brightness, exposure, center_sharp, FOCUS_SHARPNESS_FLOOR))
             return results
         for direction in (+1, -1):
             best = center_sharp
@@ -1367,8 +1530,8 @@ class Sweeper:
                 # while habis karena cap langkah (bukan break): catat supaya
                 # kelihatan di log kalau cap ini yang menghentikan walk.
                 self.runlog.line(
-                    "FOCUS WALK CAP res=%s e=%d arah=%+d: berhenti di %d langkah "
-                    "(cap %d)" % (self.resolution, exposure, direction,
+                    "FOCUS WALK CAP res=%s b=%s e=%d arah=%+d: berhenti di %d langkah "
+                    "(cap %d)" % (self.resolution, self.brightness, exposure, direction,
                                   steps, FOCUS_MAX_STEPS_PER_DIR))
         return results
 
@@ -1389,12 +1552,17 @@ class Sweeper:
 
     # -- sweep penuh ---------------------------------------------------------
     def run(self, exposure_start, focus_center, repeats=2, shuffle=False,
-            shuffle_seed=20261205, resolutions=None):
-        """Loop RESOLUSI (terluar) -> ulangan -> sat x contrast -> exposure
-        -> focus. Untuk tiap resolusi, kamera di-set lebar/tingginya sekali
-        (set_resolution + verifikasi) lalu sweep penuh jalan di dalamnya;
-        resolusi yang kameranya menolak ukuran itu dilewati, sweep lanjut
-        ke resolusi berikutnya.
+            shuffle_seed=20261205, resolutions=None, brightness_levels=None,
+            sat_values=None, contrast_values=None):
+        """Loop RESOLUSI (terluar) -> BRIGHTNESS (PWM lampu) -> ulangan ->
+        sat x contrast -> exposure -> focus. Untuk tiap resolusi, kamera
+        di-set lebar/tingginya sekali (set_resolution + verifikasi) lalu
+        sweep penuh jalan di dalamnya; resolusi yang kameranya menolak
+        ukuran itu dilewati, sweep lanjut ke resolusi berikutnya. Untuk
+        tiap level brightness, lampu di-set lewat Arduino sekali
+        (set_brightness + tunggu settle) lalu sweep jalan di level itu;
+        bila Arduino GAGAL di tengah jalan, sweep BERHENTI bersih
+        (jangan sweep dengan lampu nyangkut di level yang salah).
 
         Aturan berhenti exposure berlaku PER kombinasi (sat, contrast):
         2 exposure jelek berturut-turut hanya mengakhiri loop exposure
@@ -1408,8 +1576,14 @@ class Sweeper:
         aturan berhenti adaptif bergantung pada urutan itu."""
         if resolutions is None:
             resolutions = list(RESOLUTIONS)
+        if brightness_levels is None:
+            brightness_levels = list(PWM_LEVELS)
+        if sat_values is None:
+            sat_values = list(SAT_VALUES)
+        if contrast_values is None:
+            contrast_values = list(CONTRAST_VALUES)
         combos = [(sat, contrast)
-                  for sat in SAT_VALUES for contrast in CONTRAST_VALUES]
+                  for sat in sat_values for contrast in contrast_values]
         if shuffle:
             random.Random(shuffle_seed).shuffle(combos)
             self.runlog.line("Urutan kombinasi (sat, contrast) diacak "
@@ -1423,42 +1597,58 @@ class Sweeper:
                           "jalan di ukuran itu." % (res_tag, width, height))
                     continue
                 print("=== RESOLUSI %s (%dx%d) ===" % (res_tag, width, height))
-                for rep in range(1, repeats + 1):
-                    for sat, contrast in combos:
-                        bad_streak = 0
-                        try:
-                            for exposure in range(exposure_start, EXPOSURE_MIN - 1, -1):
-                                try:
-                                    results = self.focus_walk(sat, contrast, exposure,
-                                                              focus_center, rep)
-                                except CapReached:
-                                    raise
-                                except Exception as exc:
-                                    self.runlog.line(
-                                        "EXPOSURE GAGAL res=%s sat=%d c=%d e=%d r=%d: %s: %s"
-                                        % (res_tag, sat, contrast, exposure, rep,
-                                           type(exc).__name__, exc))
-                                    results = []
-                                if self.exposure_is_bad(results):
-                                    bad_streak += 1
-                                    self.runlog.line(
-                                        "exposure e=%d JELEK (berturut-turut %d/2) "
-                                        "res=%s sat=%d c=%d r=%d"
-                                        % (exposure, bad_streak, res_tag, sat, contrast, rep))
-                                    if bad_streak >= 2:
-                                        raise StopSweep(
-                                            "2 exposure jelek berturut-turut (res=%s sat=%d c=%d "
-                                            "r=%d, terakhir e=%d)"
-                                            % (res_tag, sat, contrast, rep, exposure))
-                                else:
-                                    bad_streak = 0
-                        except CapReached:
-                            raise
-                        except StopSweep as exc:
-                            # Hanya loop exposure kombinasi ini yang berhenti;
-                            # sweep lanjut ke kombinasi (sat, contrast) berikut.
-                            self.runlog.line("STOP exposure combo ini: %s" % exc)
-                            continue
+                for pwm in brightness_levels:
+                    # Set lampu SEKALI per level PWM (bukan per foto).
+                    try:
+                        self.set_brightness(pwm)
+                    except ArduinoError as exc:
+                        # Lampu tidak bisa di-set — berhenti, jangan sweep
+                        # buta dengan lampu nyangkut di level sebelumnya.
+                        msg = ("berhenti: Arduino gagal set PWM %s: %s"
+                               % (pwm, exc))
+                        print("ARDUINO GAGAL: %s" % exc)
+                        self.runlog.line("ARDUINO GAGAL set PWM %s: %s — "
+                                         "sweep berhenti." % (pwm, exc))
+                        return msg
+                    print("--- BRIGHTNESS PWM %s ---"
+                          % ("(lampu 24V penuh, tanpa Arduino)"
+                             if pwm is None else pwm))
+                    for rep in range(1, repeats + 1):
+                        for sat, contrast in combos:
+                            bad_streak = 0
+                            try:
+                                for exposure in range(exposure_start, EXPOSURE_MIN - 1, -1):
+                                    try:
+                                        results = self.focus_walk(sat, contrast, exposure,
+                                                                  focus_center, rep)
+                                    except CapReached:
+                                        raise
+                                    except Exception as exc:
+                                        self.runlog.line(
+                                            "EXPOSURE GAGAL res=%s b=%s sat=%d c=%d e=%d r=%d: %s: %s"
+                                            % (res_tag, self.brightness, sat, contrast, exposure, rep,
+                                               type(exc).__name__, exc))
+                                        results = []
+                                    if self.exposure_is_bad(results):
+                                        bad_streak += 1
+                                        self.runlog.line(
+                                            "exposure e=%d JELEK (berturut-turut %d/2) "
+                                            "res=%s b=%s sat=%d c=%d r=%d"
+                                            % (exposure, bad_streak, res_tag, self.brightness, sat, contrast, rep))
+                                        if bad_streak >= 2:
+                                            raise StopSweep(
+                                                "2 exposure jelek berturut-turut (res=%s b=%s sat=%d c=%d "
+                                                "r=%d, terakhir e=%d)"
+                                                % (res_tag, self.brightness, sat, contrast, rep, exposure))
+                                    else:
+                                        bad_streak = 0
+                            except CapReached:
+                                raise
+                            except StopSweep as exc:
+                                # Hanya loop exposure kombinasi ini yang berhenti;
+                                # sweep lanjut ke kombinasi (sat, contrast) berikut.
+                                self.runlog.line("STOP exposure combo ini: %s" % exc)
+                                continue
         except CapReached:
             self.runlog.line("STOP: cap --max-photos tercapai (%d foto)"
                              % self.max_photos)
@@ -1490,10 +1680,11 @@ def write_summary(log_dir, photo_dir, log_root_note, photo_root_note,
     if detected:
         best = max(detected, key=lambda r: (r["lolos"], -abs(r["bias"])))
         lines.append("setting terbaik: lolos=%d/11 bias=%+.4f mm gray=%.1f sharp_roi=%.1f "
-                     "res=%s sat=%s contrast=%s exposure=%s focus=%s%s"
+                     "res=%s brightness=%s sat=%s contrast=%s exposure=%s focus=%s%s"
                      % (best["lolos"], best["bias"], best.get("gray", 0.0),
                         best.get("sharpness_roi", 0.0),
                         best.get("resolution", "?"),
+                        best.get("brightness", "?"),
                         best.get("sat", "?"), best.get("contrast", "?"),
                         best.get("exposure", "?"), best.get("focus", "?"),
                         (" foto=" + best["photo_file"]) if best.get("photo_file") else ""))
@@ -1508,25 +1699,93 @@ def write_summary(log_dir, photo_dir, log_root_note, photo_root_note,
     return text
 
 
+def parse_brightness_levels(value):
+    """Ubah --brightness-levels (misal "64,128,255") jadi daftar int 0-255.
+    None / string kosong -> PWM_LEVELS default (mode all-in).
+    Nilai di luar 0-255 / bukan angka -> ValueError."""
+    if value is None or not str(value).strip():
+        return list(PWM_LEVELS)
+    out = []
+    for raw in str(value).split(","):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            v = int(raw)
+        except ValueError:
+            raise ValueError("brightness bukan angka: %r (pakai 0-255, "
+                             "dipisah koma, misal --brightness-levels 64,128,255)"
+                             % raw)
+        if not 0 <= v <= 255:
+            raise ValueError("brightness di luar 0-255: %d" % v)
+        if v not in out:
+            out.append(v)
+    if not out:
+        return list(PWM_LEVELS)
+    return out
+
+
+def parse_int_list(value, name, lo, hi, default):
+    """Ubah --saturation / --contrast (misal "0,255") jadi daftar int.
+    None / kosong -> default. Nilai di luar lo-hi / bukan angka ->
+    ValueError."""
+    if value is None or not str(value).strip():
+        return list(default)
+    out = []
+    for raw in str(value).split(","):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            v = int(raw)
+        except ValueError:
+            raise ValueError("%s bukan angka: %r" % (name, raw))
+        if not lo <= v <= hi:
+            raise ValueError("%s di luar %d-%d: %d" % (name, lo, hi, v))
+        if v not in out:
+            out.append(v)
+    if not out:
+        return list(default)
+    return out
+
+
 def print_dry_run(max_photos, exposure_start, focus_center, repeats=2,
                   shuffle=False, shuffle_seed=20261205, resolutions=None,
-                  log_csv_path=None):
+                  log_csv_path=None, brightness_levels=None, sat_values=None,
+                  contrast_values=None, arduino_port=None, no_arduino=False):
     """Rencana sweep TANPA menyentuh kamera (dan tanpa membuat folder).
     Bila log_csv_path diberikan dan filenya ada, laporkan berapa setting
     yang akan di-skip karena sudah ada di log itu (resume) — log lama
-    tanpa kolom resolution dihitung sebagai 4K."""
+    tanpa kolom resolution dihitung sebagai 4K, log lama tanpa kolom
+    brightness dihitung sebagai lampu 24V penuh (bukan PWM)."""
     if resolutions is None:
         resolutions = list(RESOLUTIONS)
+    if brightness_levels is None:
+        brightness_levels = list(PWM_LEVELS)
+    if sat_values is None:
+        sat_values = list(SAT_VALUES)
+    if contrast_values is None:
+        contrast_values = list(CONTRAST_VALUES)
     print("DRY-RUN — rencana sweep (kamera TIDAK disentuh, tidak ada foto)")
     print("  resolusi              : %s"
           % ", ".join("%s (%dx%d)" % (t, w, h) for w, h, t in resolutions))
     print("                          (loop terluar: tiap resolusi di-set sekali,")
     print("                          lalu sweep penuh jalan di dalamnya; nama file")
-    print("                          {n}_{RES}_f{focus}_c{contrast}_s{sat}_e{exposure}_r{rep}.png;")
+    print("                          {n}_{RES}_f{focus}_c{contrast}_s{sat}_e{exposure}_b{pwm}_r{rep}.png;")
     print("                          mm/px di-scale dari lebar: 4K 0.11592, 2K 0.17388,")
     print("                          1080 0.23184, 720 0.34776)")
+    if no_arduino:
+        print("  brightness            : TIDAK DIKONTROL (--no-arduino) — lampu 24V penuh,")
+        print("                          nama file tanpa tag _b, kolom brightness kosong")
+        n_pwm = 1
+    else:
+        print("  brightness (PWM)      : %s (%d level, Arduino %s, baud 9600)"
+              % (brightness_levels, len(brightness_levels), arduino_port))
+        print("                          (lampu di-set per level, tunggu %.1f dtk sampai stabil)"
+              % ARDUINO_SETTLE_SECONDS)
+        n_pwm = len(brightness_levels)
     print("  saturation x contrast : %s x %s = %d kombinasi"
-          % (SAT_VALUES, CONTRAST_VALUES, len(SAT_VALUES) * len(CONTRAST_VALUES)))
+          % (sat_values, contrast_values, len(sat_values) * len(contrast_values)))
     print("  urutan kombinasi      : %s"
           % ("acak (--shuffle, seed=%d)" % shuffle_seed if shuffle
              else "tetap (sat naik, lalu contrast naik)"))
@@ -1545,7 +1804,7 @@ def print_dry_run(max_photos, exposure_start, focus_center, repeats=2,
     print("  ketajaman focus       : sharpness_roi (varians Laplacian di ROI")
     print("                          plat/lubang, metrik utama); sharpness_frame")
     print("                          (seluruh frame) hanya kolom sekunder")
-    print("  urutan                : resolusi -> ulangan -> sat -> contrast -> exposure -> focus")
+    print("  urutan                : resolusi -> brightness -> ulangan -> sat -> contrast -> exposure -> focus")
     print("                          (1 exposure = test focus + delta-nya)")
     print("  berhenti exposure     : 2 nilai exposure jelek berturut-turut")
     print("                          (deteksi gagal / gray < %.1f) — TANPA GT, dan"
@@ -1556,25 +1815,39 @@ def print_dry_run(max_photos, exposure_start, focus_center, repeats=2,
     # Batas atas kasar: semua exposure x seluruh rentang focus.
     worst_focus = (FOCUS_MAX - focus_center) // FOCUS_STEP + \
         (focus_center - FOCUS_MIN) // FOCUS_STEP + 1
-    worst = len(resolutions) * len(SAT_VALUES) * len(CONTRAST_VALUES) * repeats * \
+    worst = len(resolutions) * n_pwm * len(sat_values) * len(contrast_values) * repeats * \
         (exposure_start - EXPOSURE_MIN + 1) * worst_focus
     print("  batas atas kasar      : %d foto (bila focus jalan penuh tiap exposure;"
           % worst)
     print("                          kenyataannya jauh lebih sedikit karena peak-find")
     print("                          berhenti dini + aturan 2-exposure-jelek)")
+    # Perkiraan realistis: peak-find biasanya menguji ~7 nilai focus per
+    # exposure (tengah + beberapa langkah tiap arah), bukan 501.
+    realistis = len(resolutions) * n_pwm * len(sat_values) * len(contrast_values) * repeats * \
+        (exposure_start - EXPOSURE_MIN + 1) * 7
+    print("  perkiraan realistis   : ~%d foto (peak-find ~7 focus per exposure; "
+          "aturan 2-exposure-jelek memotong ujung gelap/terang)" % realistis)
     # Resume: berapa setting yang sudah ada di log dan akan di-skip.
     if log_csv_path:
         print("  log resume dibaca dari: %s" % log_csv_path)
         if os.path.exists(log_csv_path):
             logged = load_logged(log_csv_path)
             per_res = {}
+            per_bri = {}
             for key in logged:
                 per_res[key[0]] = per_res.get(key[0], 0) + 1
+                per_bri[key[1]] = per_bri.get(key[1], 0) + 1
             print("  resume-skip         : %d setting sudah ada di log, akan dilewati "
                   "(tidak difoto ulang)" % len(logged))
             for _w, _h, tag in resolutions:
                 print("                          %s: %d setting sudah ada"
                       % (tag, per_res.get(tag, 0)))
+            for bri in brightness_levels:
+                print("                          PWM %s: %d setting sudah ada"
+                      % (bri, per_bri.get(bri, 0)))
+            if per_bri.get(None):
+                print("                          tanpa PWM (log v1 / tanpa Arduino): %d setting"
+                      % per_bri[None])
             if per_res.get("4K"):
                 try:
                     with open(log_csv_path, encoding="utf-8") as _f:
@@ -1603,38 +1876,49 @@ def parse_args(argv=None):
         description="MODE ALL-IN (default): jalankan TANPA argumen untuk sweep "
                     "FULL dengan semua nilai default — tidak perlu setting "
                     "satu-satu dulu. Adaptive camera-parameter sweep "
-                    "(exposure/focus/saturation/contrast) + fast measurement "
+                    "(brightness PWM lampu via Arduino + exposure/focus/"
+                    "saturation/contrast) + fast measurement "
                     "untuk rig plat 11 lubang 10L. Foto + log ke D: bila bisa "
                     "ditulis, kalau tidak ke fallback C:.",
         epilog="MODE ALL-IN — tanpa argumen, yang dijalankan adalah: "
                "(1) KEEMPAT resolusi 4K (3840x2160), 2K (2560x1440), 1080 "
                "(1920x1080), 720 (1280x720) — loop terluar, tiap resolusi "
                "di-set sekali lalu sweep penuh jalan di dalamnya; nama file "
-               "{n}_{RES}_f{focus}_c{contrast}_s{sat}_e{exposure}_r{rep}.png "
-               "(file lama tanpa tag = 4K); mm/px di-scale dari lebar frame; "
-               "(2) semua kombinasi saturation [0, 255] x contrast [33, 255]; "
-               "(3) semua exposure -1 turun sampai -9, berhenti adaptif "
+               "{n}_{RES}_f{focus}_c{contrast}_s{sat}_e{exposure}_b{pwm}_r{rep}.png "
+               "(file lama tanpa tag _b = lampu 24V penuh tanpa PWM; file lama "
+               "tanpa tag = 4K); mm/px di-scale dari lebar frame; "
+               "(2) 8 level brightness PWM [16, 32, 64, 96, 128, 160, 192, 255] "
+               "lewat Arduino COM6 (baud 9600, tunggu 0,5 dtk per level) — "
+               "loop kedua setelah resolusi; bila port Arduino tidak bisa "
+               "dibuka, sweep BERHENTI dengan pesan jelas (jangan sweep "
+               "dengan lampu nyangkut); --no-arduino melewati kontrol lampu; "
+               "(3) saturation [0] x contrast [33] (dikunci — EDA v1 "
+               "membuktikan tidak berpengaruh; override darurat "
+               "--saturation / --contrast); "
+               "(4) semua exposure -1 turun sampai -9, berhenti adaptif "
                "PER KOMBINASI setelah 2 exposure jelek berturut-turut "
                "(deteksi gagal / gray < 10 — TANPA GT, tidak menghentikan "
                "seluruh sweep); "
-               "(4) focus peak-find adaptif per exposure, mulai dari tengah "
+               "(5) focus peak-find adaptif per exposure, mulai dari tengah "
                "450, langkah 2, jalan naik lalu turun, berhenti tiap arah "
                "setelah 2 langkah berturut-turut < 80% ketajaman terbaik "
                "(ketajaman = sharpness_roi, varians Laplacian di ROI "
                "plat/lubang), dengan lantai ketajaman 3,0 (di bawah lantai: "
                "walk dilewati / arah berhenti) dan cap 25 langkah per arah; "
-               "(5) setiap setting difoto 2 kali (--repeats 2, ulangan "
+               "(6) setiap setting difoto 2 kali (--repeats 2, ulangan "
                "ditandai _r1/_r2 di nama file dan kolom repeat di log); "
-               "(6) fast measure MIC RAW per foto (11 lubang, identitas dari "
+               "(7) fast measure MIC RAW per foto (11 lubang, identitas dari "
                "posisi saja, GT VMS hanya untuk penilaian bias/lolos); "
-               "(7) output foto ke D:/captures dan log ke D:/logs/time_HHMM/ "
+               "(8) output foto ke D:/captures dan log ke D:/logs/time_HHMM/ "
                "(fallback C:/Users/NPC/Documents/skripsi/captures/new_test "
-               "bila D: tidak bisa ditulis), resume-safe, log CSV "
+               "bila D: tidak bisa ditulis), resume-safe (kunci resume "
+               "mencakup resolusi DAN brightness), log CSV "
                "incremental per foto. "
                "RESUME: log dir baru dibuat per run, jadi untuk MELANJUTKAN "
                "run lama pakai --log-dir YANG SAMA dengan run lama itu; "
                "setting yang sudah ada di log (log lama tanpa kolom "
-               "resolution dihitung sebagai 4K) di-skip, tidak difoto ulang. "
+               "resolution dihitung sebagai 4K, tanpa kolom brightness "
+               "dihitung sebagai lampu 24V penuh) di-skip, tidak difoto ulang. "
                "--dry-run melaporkan berapa setting yang akan di-skip dan "
                "dari log mana. "
                "Argumen CLI di bawah HANYA override nilai default itu. "
@@ -1642,14 +1926,19 @@ def parse_args(argv=None):
                "python sweep_capture.py --dry-run | "
                "python sweep_capture.py --dry-run --resolutions 2K | "
                "python sweep_capture.py --resolutions 2K,720 | "
+               "python sweep_capture.py --brightness-levels 64,128,255 | "
+               "python sweep_capture.py --no-arduino --dry-run | "
                "python sweep_capture.py --log-dir D:/logs/time_0148 | "
                "python sweep_capture.py --max-photos 500")
     ap.add_argument("--photo-dir", default=None,
                     help="paksa direktori foto (default: D:/captures, fallback C:)")
     ap.add_argument("--log-dir", default=None,
                     help="paksa direktori log (default: D:/logs/time_HHMM, fallback C:)")
-    ap.add_argument("--max-photos", type=int, default=3000,
-                    help="cap jumlah foto, berhenti bersih bila tercapai (default 3000)")
+    ap.add_argument("--max-photos", type=int, default=10000,
+                    help="cap jumlah foto, berhenti bersih bila tercapai (default 10000; "
+                         "perkiraan realistis sweep v2 penuh ~4000-6500 foto, jadi cap "
+                         "ini di atas perkiraan tapi tetap jadi pengaman bila focus "
+                         "walk lepas kendali)")
     ap.add_argument("--dry-run", action="store_true",
                     help="tampilkan rencana sweep saja, tanpa menyentuh kamera")
     ap.add_argument("--exposure-start", type=int, default=EXPOSURE_START,
@@ -1672,11 +1961,45 @@ def parse_args(argv=None):
     ap.add_argument("--shuffle-seed", type=int, default=20261205,
                     help="seed pengacakan --shuffle (default 20261205; seed yang "
                          "sama = urutan yang sama, jadi sweep bisa diulang persis)")
+    ap.add_argument("--brightness-levels", default=None, metavar="PWM[,PWM...]",
+                    help="level PWM lampu (0-255, dipisah koma), misal "
+                         "--brightness-levels 64,128,255 (default: "
+                         "16,32,64,96,128,160,192,255; lampu di-set per level "
+                         "lewat Arduino, tunggu 0,5 dtk sampai stabil)")
+    ap.add_argument("--arduino-port", default=ARDUINO_PORT,
+                    help="port serial Arduino (default COM6; cek di Device Manager)")
+    ap.add_argument("--arduino-baud", type=int, default=ARDUINO_BAUD,
+                    help="baud serial Arduino (default 9600 — HARUS sama dengan "
+                         "Serial.begin() di sketch Arduino)")
+    ap.add_argument("--no-arduino", action="store_true",
+                    help="lewati kontrol lampu (lampu 24V penuh, nama file tanpa "
+                         "tag _b, kolom brightness kosong); hanya untuk testing "
+                         "tanpa Arduino. Tanpa flag ini, port Arduino yang gagal "
+                         "dibuka MENGHENTIKAN sweep (bukan sweep buta).")
+    ap.add_argument("--saturation", default=None, metavar="S[,S...]",
+                    help="nilai saturation, dipisah koma (default: 0 saja — "
+                         "dikunci, EDA v1 membuktikan tidak berpengaruh; "
+                         "override darurat, misal --saturation 0,255)")
+    ap.add_argument("--contrast", default=None, metavar="C[,C...]",
+                    help="nilai contrast, dipisah koma (default: 33 saja — "
+                         "dikunci, EDA v1 membuktikan tidak berpengaruh; "
+                         "override darurat, misal --contrast 33,255)")
     args = ap.parse_args(argv)
     try:
         args.resolutions = parse_resolutions(args.resolutions)
     except ValueError as exc:
         ap.error(str(exc))
+    try:
+        args.brightness_levels = parse_brightness_levels(args.brightness_levels)
+    except ValueError as exc:
+        ap.error(str(exc))
+    try:
+        args.sat_values = parse_int_list(args.saturation, "saturation", 0, 255, SAT_VALUES)
+        args.contrast_values = parse_int_list(args.contrast, "contrast", 0, 255, CONTRAST_VALUES)
+    except ValueError as exc:
+        ap.error(str(exc))
+    if args.no_arduino:
+        args.brightness_levels = [None]
     return args
 
 
@@ -1698,7 +2021,9 @@ def main(argv=None):
                                        "sweep_log.csv")
         print_dry_run(args.max_photos, args.exposure_start, args.focus_center,
                       args.repeats, args.shuffle, args.shuffle_seed,
-                      args.resolutions, dry_log_csv)
+                      args.resolutions, dry_log_csv, args.brightness_levels,
+                      args.sat_values, args.contrast_values,
+                      args.arduino_port, args.no_arduino)
         return 0
 
     # -- root foto & log (D: dulu, fallback C: bila D: tidak bisa ditulis) --
@@ -1735,26 +2060,60 @@ def main(argv=None):
     runlog = RunLog(log_dir)
     runlog.line("START sweep_capture.py foto=%s (%s) log=%s (%s) max_photos=%d "
                 "exposure_start=%d focus_center=%d repeats=%d shuffle=%s "
-                "shuffle_seed=%d resolutions=%s"
+                "shuffle_seed=%d resolutions=%s brightness_levels=%s arduino=%s%s"
                 % (photo_dir, photo_note, log_dir, log_note, args.max_photos,
                    args.exposure_start, args.focus_center, args.repeats,
                    args.shuffle, args.shuffle_seed,
-                   ",".join(t for _w, _h, t in args.resolutions)))
+                   ",".join(t for _w, _h, t in args.resolutions),
+                   ",".join(str(b) for b in args.brightness_levels),
+                   ("TIDAK DIKONTROL (--no-arduino)" if args.no_arduino
+                    else "%s baud %d" % (args.arduino_port, args.arduino_baud)),
+                   " sat=%s contrast=%s" % (args.sat_values, args.contrast_values)))
 
     # -- mode ALL-IN: tanpa override apa pun = sweep FULL dengan default --
     all_in = (args.photo_dir is None and args.log_dir is None
-              and args.max_photos == 3000  # default --max-photos
+              and args.max_photos == 10000  # default --max-photos
               and args.exposure_start == EXPOSURE_START
               and args.focus_center == FOCUS_CENTER
               and args.repeats == 2 and not args.shuffle
               and args.shuffle_seed == 20261205
-              and args.resolutions == list(RESOLUTIONS))
+              and args.resolutions == list(RESOLUTIONS)
+              and args.brightness_levels == list(PWM_LEVELS)
+              and args.sat_values == list(SAT_VALUES)
+              and args.contrast_values == list(CONTRAST_VALUES)
+              and not args.no_arduino
+              and args.arduino_port == ARDUINO_PORT
+              and args.arduino_baud == ARDUINO_BAUD)
     if all_in:
         print("MODE ALL-IN: sweep FULL dengan nilai default "
-              "(resolusi 4K + 2K + 1080 + 720, sat [0, 255] x contrast "
-              "[33, 255], exposure -1..-9, "
+              "(resolusi 4K + 2K + 1080 + 720, brightness PWM "
+              "[16, 32, 64, 96, 128, 160, 192, 255] via Arduino COM6, "
+              "sat [0] x contrast [33], exposure -1..-9, "
               "focus peak-find dari 450, 2 ulangan per setting) — tanpa argumen.")
         runlog.line("MODE ALL-IN (tanpa argumen): sweep FULL dengan default.")
+
+    # -- Arduino (buka DULU, sebelum kamera): port gagal = berhenti,
+    #    jangan sweep dengan lampu nyangkut di satu brightness. --
+    arduino = None
+    if not args.no_arduino:
+        arduino = ArduinoLamp(args.arduino_port, args.arduino_baud)
+        try:
+            arduino.open()
+        except ArduinoError as exc:
+            print("ARDUINO GAGAL: %s" % exc)
+            print("Sweep dibatalkan (lampu tidak bisa dikontrol — jangan "
+                  "sweep buta). Perbaiki port/kabel lalu jalankan lagi, "
+                  "atau pakai --no-arduino untuk testing tanpa kontrol lampu.")
+            runlog.line("ARDUINO GAGAL: %s — sweep dibatalkan." % exc)
+            runlog.close()
+            return 1
+        print("Arduino OK: %s baud %d (PWM 0-255, settle %.1f dtk/level)"
+              % (args.arduino_port, args.arduino_baud, ARDUINO_SETTLE_SECONDS))
+        runlog.line("Arduino OK: %s baud %d." % (args.arduino_port, args.arduino_baud))
+    else:
+        print("Arduino DILEWATI (--no-arduino): lampu 24V penuh, brightness "
+              "tidak dikontrol.")
+        runlog.line("Arduino dilewati (--no-arduino).")
 
     # -- kamera (tidak ada kamera = keluar tenang, tanpa traceback) --
     # Resolusi TIDAK dicek di sini: tiap resolusi di-set + diverifikasi
@@ -1783,12 +2142,13 @@ def main(argv=None):
               % len(logged))
         runlog.line("Resume: %d kombinasi sudah ada di log, dilewati." % len(logged))
 
-    sweeper = Sweeper(cam, photo_dir, runlog, logged, args.max_photos)
+    sweeper = Sweeper(cam, photo_dir, runlog, logged, args.max_photos, arduino)
     stop_reason = "selesai (semua kombinasi)"
     try:
         stop_reason = sweeper.run(args.exposure_start, args.focus_center,
                                   args.repeats, args.shuffle, args.shuffle_seed,
-                                  args.resolutions)
+                                  args.resolutions, args.brightness_levels,
+                                  args.sat_values, args.contrast_values)
     except KeyboardInterrupt:
         stop_reason = "dihentikan pengguna (Ctrl+C)"
         print("\nDihentikan pengguna (Ctrl+C) — menulis ringkasan...")
@@ -1800,6 +2160,11 @@ def main(argv=None):
     finally:
         try:
             cam.release()
+        except Exception:
+            pass
+        try:
+            if arduino is not None:
+                arduino.close()
         except Exception:
             pass
         elapsed = time.time() - t0
