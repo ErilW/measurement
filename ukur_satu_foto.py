@@ -47,6 +47,12 @@ import json
 import math
 import os
 import sys
+
+try:
+    from alarm_notify import send_alarm
+except ImportError:  # alarm_notify.py tidak ada: script tetap jalan, tanpa alarm
+    send_alarm = None
+
 from collections import Counter
 from multiprocessing import Pool
 from typing import Dict, List, Optional, Tuple, Any
@@ -1079,14 +1085,28 @@ def measure_one_photo(path):
     print(f"\nRINGKASAN {os.path.basename(path)}: bias {b.mean():+.4f} mm | "
           f"lolos {sum(passes)}/11 | MaxAE {np.abs(b).max():.4f} mm")
     print(f"crop tersimpan di: {crop_dir}")
+    return int(sum(passes)), float(b.mean())
 
 
 def main():
     ap = argparse.ArgumentParser(
         description="Ukur SATU foto plat (WA/raw) dengan pipeline tes terang.")
     ap.add_argument("photo", help="path foto (png/jpg, 4K atau hasil WA)")
+    ap.add_argument("--alarm", action="store_true",
+                    help="bunyi alarm Windows (toast + bunyi looping) saat "
+                         "script selesai atau dibatalkan; matikan lewat "
+                         "tombol di notifikasi")
     args = ap.parse_args()
-    measure_one_photo(args.photo)
+    hasil = measure_one_photo(args.photo)
+    if args.alarm and send_alarm is not None:
+        if hasil is not None:
+            _lolos, _bias = hasil
+            send_alarm("Ukur foto selesai",
+                       "%s: lolos %d/11 | bias %+.4f mm"
+                       % (os.path.basename(args.photo), _lolos, _bias))
+        else:
+            send_alarm("Ukur foto selesai",
+                       "%s: selesai (deteksi gagal)" % os.path.basename(args.photo))
 
 
 if __name__ == "__main__":
