@@ -67,6 +67,11 @@ import os
 import re
 import sys
 
+try:
+    from alarm_notify import send_alarm
+except ImportError:  # alarm_notify.py tidak ada: script tetap jalan, tanpa alarm
+    send_alarm = None
+
 import cv2
 import numpy as np
 
@@ -1184,7 +1189,14 @@ def main(argv=None):
     ap.add_argument("--crops-dir", default=None,
                     help="bila diisi, simpan crop tiap lubang sebagai "
                          "{stem}_{lid}.png di folder ini (default: OFF)")
+    ap.add_argument("--alarm", action="store_true",
+                    help="bunyi alarm Windows (toast + bunyi looping) saat "
+                         "script selesai atau dibatalkan; matikan lewat "
+                         "tombol di notifikasi")
     args = ap.parse_args(argv)
+    def _alarm(title, msg):
+        if args.alarm and send_alarm is not None:
+            send_alarm(title, msg)
 
     # Mode ALL-IN: tanpa argumen, resolve folder foto default berurutan.
     photo_dir = args.photo_dir or resolve_default_photo_dir()
@@ -1197,12 +1209,14 @@ def main(argv=None):
         print("Jalankan dengan folder foto sebagai argumen, contoh:",
               file=sys.stderr)
         print("  python measure_eda.py D:/captures", file=sys.stderr)
+        _alarm("Ukur EDA dibatalkan", "Tidak ada folder foto.")
         return 2
     if args.photo_dir is None:
         print(f"Mode ALL-IN: folder foto default dipakai: {photo_dir}",
               flush=True)
     if not os.path.isdir(photo_dir):
         print(f"ERROR: folder tidak ada: {photo_dir}", file=sys.stderr)
+        _alarm("Ukur EDA dibatalkan", "Folder foto tidak ada.")
         return 2
     output = args.output
     if output is None:
@@ -1256,6 +1270,8 @@ def main(argv=None):
     print(f"\nSELESAI: foto={len(files)} baris={total_rows} "
           f"foto_gagal={failed_photos}", flush=True)
     print(f"CSV: {output}", flush=True)
+    _alarm("Ukur EDA selesai",
+           f"Foto: {len(files)} | baris: {total_rows} | gagal: {failed_photos}")
     return 0
 
 
