@@ -16,16 +16,19 @@ Kalau combo tidak diberi focus (cuma exposure,PWM), focus dicari lagi
 (peak-find 3 level di sekitar --focus-center, default 448).
 Sat 0, contrast 33, resolusi 4K (bisa diubah --resolution).
 Foto BARU (fresh capture, 10 ulang per setting = 50 foto).
-mm/px TIDAK dipakai di sini (cuma motret); waktu ngukur nanti pakai:
-  python measure_eda.py D:/repeat_10l --mm-px 0.11592
+SATU PERINTAH: motret + langsung ukur (mm/px 10L 0.11592), hasil
+lolos per foto + per setting langsung diprint di akhir. Tidak perlu
+jalankan measure_eda.py terpisah. Pakai --no-measure bila hanya mau
+motret saja.
 
 Pakai:
   python test_repeat_10l.py --dry-run
-  python test_repeat_10l.py                       (5 setting x 10 ulang = 50 foto)
+  python test_repeat_10l.py                       (5 setting x 10 ulang = 50 foto, motret + ukur)
   python test_repeat_10l.py --repeats 5           (5 setting x 5 ulang = 25 foto)
   python test_repeat_10l.py --combos="-2,16,448"  (cuma setting terbaik)
   python test_repeat_10l.py --combos="-2,16"      (tanpa focus -> peak-find)
   python test_repeat_10l.py --resolution 720      (uji di 720p)
+  python test_repeat_10l.py --no-measure          (hanya motret, tanpa ukur)
   python test_repeat_10l.py --no-arduino          (tanpa kontrol lampu)
 """
 import argparse
@@ -252,6 +255,12 @@ def main():
     ap.add_argument("--arduino-port", default=ARDUINO_PORT)
     ap.add_argument("--no-arduino", action="store_true",
                     help="tanpa kontrol lampu (PWM tidak diubah)")
+    ap.add_argument("--no-measure", action="store_true",
+                    help="hanya motret, JANGAN ukur (default: motret + "
+                         "langsung ukur, satu perintah, hasil langsung keluar)")
+    ap.add_argument("--mm-px", type=float, default=0.11592,
+                    help="mm/px kalibrasi w_plat 4K untuk pengukuran "
+                         "(default 0.11592 = 10L)")
     ap.add_argument("--dry-run", action="store_true",
                     help="tampilkan rencana saja, tanpa menyentuh kamera")
     args = ap.parse_args()
@@ -379,10 +388,126 @@ def main():
 
     print("SELESAI: %d foto tersimpan di %s (frame hitam: %d)"
           % (n_ok, args.photo_dir, n_hitam))
-    print("Langkah berikut (ukur, mm/px 10L):")
-    print("  python measure_eda.py %s --mm-px 0.11592"
-          % args.photo_dir)
+    if args.no_measure or n_ok == 0:
+        if not args.no_measure:
+            print("Tidak ada foto, pengukuran dilewati.")
+        return 0
+    # Langsung ukur — satu perintah, tidak perlu jalankan measure_eda.py
+    # terpisah (Eril: jangan pisah, jangan dua kali urus).
+    return measure_and_summarize(args)
+
+
+def measure_and_summarize(args):
+    """Jalankan measure_eda.py di folder foto barusan (subprocess),
+    lalu print ringkasan lolos per foto dan per setting. Kembalikan
+    0 bila ukur selesai (berapa pun hasilnya), 1 bila ukur gagal jalan."""
+    import subprocess
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    measure_py = os.path.join(script_dir, "measure_eda.py")
+    out_csv = os.path.join(args.photo_dir, "eda_measurements.csv")
+    print("\n--- MENGUKUR (otomatis, mm/px %.5f) ---" % args.mm_px, flush=True)
+    if not os.path.isfile(measure_py):
+        print("GAGAL ukur: measure_eda.py tidak ketemu di %s" % script_dir)
+        print("Ukur manual: python measure_eda.py %s --mm-px %.5f"
+              % (args.photo_dir, args.mm_px))
+        return 1
+    cmd = [sys.executable, measure_py, args.photo_dir,
+           "--mm-px", str(args.mm_px), "--output", out_csv]
+    try:
+        proc = subprocess.run(cmd, capture_output=False, text=True)
+    except Exception as exc:
+        print("GAGAL jalankan measure_eda.py: %s" % exc)
+        print("Ukur manual: python measure_eda.py %s --mm-px %.5f"
+              % (args.photo_dir, args.mm_px))
+        return 1
+    if proc.returncode != 0:
+        print("measure_eda.py berhenti dengan kode %d — cek pesan di atas."
+              % proc.returncode)
+        return 1
+    # Cari CSV hasil (measure_eda.py menambah stempel waktu bila file
+    # sudah ada; ambil yang terbaru di folder foto).
+    csv_path = _newest_measure_csv(args.photo_dir, out_csv)
+    if csv_path is None:
+        print("Ukur selesai tapi CSV hasil tidak ketemu di %s"
+              % args.photo_dir)
+        return 1
+    print("\nHasil ukur: %s" % csv_path)
+    _print_measure_summary(csv_path)
     return 0
+
+
+def _newest_measure_csv(photo_dir, wanted):
+    """CSV hasil measure_eda.py (yang diminta, atau eda_measurements_*
+    terbaru di folder foto)."""
+    import glob
+    cands = []
+    if os.path.isfile(wanted):
+        cands.append(wanted)
+    cands.extend(glob.glob(os.path.join(photo_dir, "eda_measurements_*.csv")))
+    if not cands:
+        return None
+    cands.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    return cands[0]
+
+
+def _print_measure_summary(csv_path):
+    """Ringkasan lolos per foto + per setting dari CSV measure_eda.py.
+    Hanya pakai kolom err_mic_otsu_wplat_mm + gt_mm (MIC, GT VMS)."""
+    try:
+        import csv as _csv
+    except Exception:
+        return
+    try:
+        rows = list(_csv.DictReader(open(csv_path, newline="",
+                                         encoding="utf-8")))
+    except Exception as exc:
+        print("Tidak bisa baca CSV hasil: %s" % exc)
+        return
+    if not rows:
+        print("CSV hasil kosong.")
+        return
+
+    def _tol(gt):
+        return 0.05 if gt < 5 else (0.10 if gt < 10 else 0.20)
+
+    per_photo = {}
+    per_setting = {}
+    for r in rows:
+        try:
+            err = float(r.get("err_mic_otsu_wplat_mm") or "nan")
+            gt = float(r.get("gt_mm") or "nan")
+        except (TypeError, ValueError):
+            continue
+        if err != err or gt != gt:  # NaN
+            continue
+        ok = abs(err) <= _tol(gt)
+        f = r.get("photo_file", "?")
+        d = per_photo.setdefault(f, [0, 0])
+        d[0] += 1 if ok else 0
+        d[1] += 1
+        # Setting dari nama file: rep10l_e-2_b16_f448_r1.png
+        import re as _re
+        m = _re.search(r"_e(-?\d+)_b(\d+)_f(\d+)_", f)
+        key = ("e%s/b%s/f%s" % m.groups()) if m else "?"
+        s = per_setting.setdefault(key, [0, 0, 0])
+        s[0] += 1 if ok else 0
+        s[1] += 1
+        s[2] += abs(err)
+    print("\n=== HASIL REPEATABILITY 10L (MIC, GT VMS) ===")
+    for f in sorted(per_photo):
+        lolos, n = per_photo[f]
+        print("  %s: %d/%d" % (f, lolos, n))
+    print("--- per setting ---")
+    for k in sorted(per_setting):
+        lolos, n, mae_sum = per_setting[k]
+        n_foto = max(1, n // 11)
+        print("  %s: %d/%d lubang lolos (%d foto, MAE %.3f)"
+              % (k, lolos, n, n_foto, mae_sum / max(1, n)))
+    total_lolos = sum(v[0] for v in per_photo.values())
+    total_n = sum(v[1] for v in per_photo.values())
+    n_11 = sum(1 for v in per_photo.values() if v[0] == 11 and v[1] == 11)
+    print("TOTAL: %d/%d lubang lolos, %d/%d foto 11/11"
+          % (total_lolos, total_n, n_11, len(per_photo)))
 
 
 if __name__ == "__main__":
