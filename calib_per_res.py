@@ -974,60 +974,88 @@ def main(argv=None):
             return False
 
     def autofocus():
-        """Cari focus paling tajam (sweep kasar + halus), lalu set focus.
+        """Cari focus paling tajam, 3 level (50 -> 10 -> 2), lalu set focus.
 
         Dipakai saat kalibrasi: kertas catur harus difoto pada focus
         paling tajam supaya sudut terdeteksi presisi dan mm/px akurat.
-        Sweep kasar focus 0..1000 langkah 50, lalu halus +-50 langkah 10
-        di sekitar yang terbaik. Setiap langkah: set focus, baca frame,
-        hitung sharpness pada ukuran preview (perbandingan relatif, yang
-        dicari nilainya TERTINGGI). Kembalikan (focus, sharp) terbaik.
-        Lama total ~15 detik. Selama sweep preview membeku; progres
-        dicetak ke console.
+        Level 1 kasar focus 0..1000 langkah 50, level 2 +-50 langkah 10,
+        level 3 +-10 langkah 2 di sekitar yang terbaik. Setiap langkah:
+        set focus, baca frame, hitung sharpness pada ukuran preview
+        (perbandingan relatif, yang dicari nilainya TERTINGGI).
+        Kembalikan (focus, sharp) terbaik. Lama total ~10 detik.
+
+        Kenapa bukan binary search murni (ternary search): sharpness vs
+        focus itu unimodal tapi ber-noise, dan ternary search bisa salah
+        buang sepertiga interval karena satu perbandingan yang kena noise
+        lalu kehilangan puncak selamanya (simulasi: puncak di focus 0
+        ketemu 780, puncak 1000 ketemu 339). Sweep linear 3 level lebih
+        robust karena sampling semua titik dan tidak pernah membuang
+        daerah. Supaya tetap cepat walau 3 level, tiap langkah sweep
+        pakai settle cepat (0,15 detik + buang 2 frame, bukan 0,3 detik
+        + 5 frame); focus akhir tetap di-set dengan settle normal.
         """
-        print("Autofocus: sweep focus cari yang paling tajam ...",
+        print("Autofocus (50 -> 10 -> 2): cari focus paling tajam ...",
               flush=True)
         pw = state["preview_width"]
+        cache = {}
+        n_eval = [0]
 
-        def sharp_at(focus):
-            apply_camera_settings(cam, focus, state["exposure"],
-                                  state["contrast"], state["saturation"])
+        def sharp_at_fast(focus):
+            if focus in cache:
+                return cache[focus]
+            n_eval[0] += 1
+            try:
+                cam.set(cv2.CAP_PROP_FOCUS, float(focus))
+            except Exception:
+                pass
+            time.sleep(0.15)
+            for _ in range(2):
+                try:
+                    cam.read()
+                except Exception:
+                    pass
             try:
                 ok, fr = cam.read()
             except Exception:
                 ok, fr = False, None
             if not ok or fr is None:
+                cache[focus] = 0.0
                 return 0.0
             fh, fw = fr.shape[:2]
             scale = min(1.0, pw / float(fw))
             if scale < 1.0:
                 fr = cv2.resize(fr, (int(fw * scale), int(fh * scale)),
                                 interpolation=cv2.INTER_LINEAR)
-            return sharpness(fr)
+            s = sharpness(fr)
+            cache[focus] = s
+            return s
 
-        best_f, best_s = None, -1.0
-        for f in range(FOCUS_MIN, FOCUS_MAX + 1, 50):
-            s = sharp_at(f)
-            print("  focus %4d -> sharp %.0f" % (f, s), flush=True)
-            if s > best_s:
-                best_f, best_s = f, s
+        def sweep(lo, hi, step):
+            best_f, best_s = None, -1.0
+            f = lo
+            while f <= hi:
+                s = sharp_at_fast(f)
+                print("  focus %4d -> sharp %.0f" % (f, s), flush=True)
+                if s > best_s:
+                    best_f, best_s = f, s
+                f += step
+            return best_f, best_s
+
+        best_f, best_s = sweep(FOCUS_MIN, FOCUS_MAX, 50)
         if best_f is None:
             print("Autofocus GAGAL: tidak ada frame.", flush=True)
             return None, None
         lo = max(FOCUS_MIN, best_f - 50)
         hi = min(FOCUS_MAX, best_f + 50)
-        for f in range(lo, hi + 1, 10):
-            if f == best_f:
-                continue
-            s = sharp_at(f)
-            print("  focus %4d -> sharp %.0f" % (f, s), flush=True)
-            if s > best_s:
-                best_f, best_s = f, s
+        best_f, best_s = sweep(lo, hi, 10)
+        lo = max(FOCUS_MIN, best_f - 10)
+        hi = min(FOCUS_MAX, best_f + 10)
+        best_f, best_s = sweep(lo, hi, 2)
         state["focus"] = int(best_f)
         state["dirty"] = True  # popup perlu sync (slider focus)
         apply_camera_now()
-        print("Autofocus SELESAI: focus=%d sharp=%.0f" % (best_f, best_s),
-              flush=True)
+        print("Autofocus SELESAI: focus=%d sharp=%.0f (%d titik diuji)"
+              % (best_f, best_s, n_eval[0]), flush=True)
         return best_f, best_s
 
     # --- Jendela preview + tombol CALIB ---
