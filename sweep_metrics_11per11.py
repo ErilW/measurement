@@ -1,5 +1,6 @@
-"""Sweep CAHAYA (bukan focus) untuk mencapai METRIK 11/11 — cari
-setting yang memberi plateau ~95, edge_contrast ~94, gray_crop ~9.
+"""Sweep exposure + PWM + focus untuk mencapai METRIK 11/11 — cari
+kombinasi yang memberi plateau ~95, edge_contrast ~94, gray_crop ~9,
+esf_width ~1.9.
 
 File BARU, umum (bukan L10 saja). Alasan (Eril, 6 Des 2026): metrik
 11/11 itu UNIVERSAL, bukan khusus 10L — buktinya:
@@ -11,22 +12,25 @@ File BARU, umum (bukan L10 saja). Alasan (Eril, 6 Des 2026): metrik
   dan 4L. (esf_width beda karena skala px beda — di 4L lubang lebih
   besar di px, jadi lebar tepi dalam px lebih besar; itu wajar.)
 Jadi target metriknya sama di ketinggian apa pun. Yang berubah dengan
-tinggi hanyalah SETTING (exposure/PWM) yang dibutuhkan untuk mencapai
-metrik itu — karena cahaya yang sampai ke sensor berubah dengan jarak.
+tinggi hanyalah KOMBINASI (exposure/PWM/focus) yang dibutuhkan untuk
+mencapai metrik itu — karena cahaya yang sampai ke sensor berubah
+dengan jarak. Karena itu script ini TIDAK mengunci apa pun selain
+sat/contrast/resolusi: exposure, PWM, dan focus SEMUA di-sweep.
 
-Cara kerja: sweep PWM dan exposure (focus DIKUNCI di 448, yang terbaik
-dari sweep 2), tiap kombinasi difoto 3x. Setelah motret, langsung ukur
-otomatis (measure_eda.py) dan print, per kombinasi: plateau,
-edge_contrast, gray_crop, esf_width, lolos, dan apakah metriknya kena
-target (plateau 90-105, edge_contrast 88-105, gray_crop 5-12,
-sat_frac 0). Kombinasi yang metriknya kena target DAN lolos 11/11
-adalah yang dicari.
+Cara kerja: tiap kombinasi (exposure, PWM, focus) difoto 3x. Setelah
+motret, langsung ukur otomatis (measure_eda.py) dan print, per
+kombinasi: plateau, edge_contrast, gray_crop, esf_width, lolos, dan
+apakah metriknya kena target (plateau 90-105, edge_contrast 88-105,
+gray_crop 5-12, sat_frac 0). Kombinasi yang metriknya kena target DAN
+lolos 11/11 adalah yang dicari.
 
 Pakai:
   python sweep_metrics_11per11.py --dry-run
   python sweep_metrics_11per11.py
-      (PWM 16/24/32/48/64/96/128 di e-2 + e-1/-3/-4 di b16, 3 ulang)
-  python sweep_metrics_11per11.py --pwms 16,32,64 --exposures -2,-1
+      (default: PWM 16,18,20,22,24 di e-2, focus 440,448,
+       10 kombinasi x 3 ulang = 30 foto)
+  python sweep_metrics_11per11.py --pwms 16,24,32 --exposures -2,-1 --focuses 448
+  python sweep_metrics_11per11.py --focus 448   (kunci satu focus)
   python sweep_metrics_11per11.py --no-measure   (hanya motret)
   python sweep_metrics_11per11.py --no-arduino   (tanpa kontrol lampu)
 """
@@ -49,17 +53,25 @@ DISCARD_FRAMES = 5
 SETTLE_SECONDS = 0.3
 
 # Target metrik 11/11 (universal, dari data sweep 2 + sweep 4L).
+# SEMUA metrik harus dipenuhi — bukan cuma plateau (Eril, 6 Des).
+# esf_width: target ~1,89 px (10L 11/11); rentang longgar 1,5-2,5
+# karena di ketinggian baru tepi cenderung lebih lebar.
 TARGET = {"plateau": (90.0, 105.0),
           "edge_contrast": (88.0, 105.0),
           "gray_crop": (5.0, 12.0),
-          "sat_frac": (0.0, 0.0)}
-FOCUS = 448          # dikunci (terbaik sweep 2)
+          "sat_frac": (0.0, 0.0),
+          "esf_width_px": (1.5, 2.5)}
+FOCUS = 448          # dipakai bila --focus diisi (satu focus dikunci)
 SAT = 0
 CONTRAST = 33
 MM_PX = 0.11981      # kalibrasi 6 Des 2026 (posisi sekarang)
 RESOLUTION = (3840, 2160)  # 4K
-DEFAULT_PWMS = [16, 24, 32, 48, 64, 96, 128]
-DEFAULT_EXPOSURES = [-2]
+# Default: SEMUA parameter di-sweep (Eril: "parameter nya juga semua").
+# exposure -2,-3 x PWM halus 16,18,20,22,24 x focus 436,440,444,448,452
+# = 50 kombinasi x 3 ulang = 150 foto.
+DEFAULT_PWMS = [16, 18, 20, 22, 24]
+DEFAULT_EXPOSURES = [-2, -3]
+DEFAULT_FOCUSES = [436, 440, 444, 448, 452]
 REPEATS = 3
 
 
@@ -136,16 +148,20 @@ def parse_int_list(text):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Sweep CAHAYA untuk mencapai METRIK 11/11 "
-                    "(plateau ~95, edge_contrast ~94, gray_crop ~9).")
+        description="Sweep CAHAYA + FOCUS untuk mencapai METRIK 11/11 "
+                    "(plateau ~95, edge_contrast ~94, gray_crop ~9, "
+                    "esf_width ~1.9).")
     ap.add_argument("--photo-dir", default="D:/metrics_11per11",
                     help="folder output foto (default D:/metrics_11per11)")
     ap.add_argument("--pwms", default=",".join(map(str, DEFAULT_PWMS)),
                     help="daftar PWM dipisah koma (default 16,24,32,48,64,96,128)")
     ap.add_argument("--exposures", default=",".join(map(str, DEFAULT_EXPOSURES)),
                     help="daftar exposure dipisah koma (default -2)")
-    ap.add_argument("--focus", type=int, default=FOCUS,
-                    help="focus DIKUNCI (default 448)")
+    ap.add_argument("--focus", type=int, default=None,
+                    help="SATU focus yang dikunci (default: sweep focus)")
+    ap.add_argument("--focuses", default=",".join(map(str, DEFAULT_FOCUSES)),
+                    help="daftar focus dipisah koma, dipakai bila --focus "
+                         "tidak diisi (default 440,448)")
     ap.add_argument("--repeats", type=int, default=REPEATS,
                     help="foto per kombinasi (default 3)")
     ap.add_argument("--mm-px", type=float, default=MM_PX,
@@ -163,16 +179,19 @@ def main():
     try:
         pwms = parse_int_list(args.pwms)
         exposures = parse_int_list(args.exposures)
+        focuses = ([args.focus] if args.focus is not None
+                   else parse_int_list(args.focuses))
     except ValueError as exc:
-        print("ERROR: --pwms/--exposures harus angka dipisah koma: %s" % exc)
+        print("ERROR: --pwms/--exposures/--focuses harus angka dipisah koma: %s" % exc)
         return 1
-    combos = [(e, p) for e in exposures for p in pwms]
+    combos = [(e, p, f) for e in exposures for p in pwms for f in focuses]
     total = len(combos) * args.repeats
-    print("SWEEP METRIK 11/11 — cari cahaya yang memberi plateau ~95, "
-          "edge_contrast ~94, gray_crop ~9")
-    print("  focus DIKUNCI      : %d" % args.focus)
+    print("SWEEP METRIK 11/11 — cari kombinasi exposure+PWM+focus yang "
+          "memberi plateau ~95, edge_contrast ~94, gray_crop ~9, "
+          "esf_width ~1.9")
     print("  exposure           : %s" % exposures)
     print("  PWM                : %s" % pwms)
+    print("  focus              : %s" % focuses)
     print("  kombinasi          : %d" % len(combos))
     print("  ulangan per kombinasi: %d" % args.repeats)
     print("  resolusi           : 4K (%dx%d)" % RESOLUTION)
@@ -235,17 +254,17 @@ def main():
     n_hitam = 0
     try:
         try:
-            cam.set(cv2.CAP_PROP_FOCUS, float(args.focus))
             cam.set(cv2.CAP_PROP_CONTRAST, float(CONTRAST))
             cam.set(cv2.CAP_PROP_SATURATION, float(SAT))
         except Exception:
             pass
         time.sleep(SETTLE_SECONDS)
-        for (exposure, pwm) in combos:
+        for (exposure, pwm, focus) in combos:
             if arduino is not None:
                 arduino.set_pwm(pwm)
             try:
                 cam.set(cv2.CAP_PROP_EXPOSURE, float(exposure))
+                cam.set(cv2.CAP_PROP_FOCUS, float(focus))
             except Exception:
                 pass
             time.sleep(SETTLE_SECONDS)
@@ -257,8 +276,8 @@ def main():
             for rep in range(1, args.repeats + 1):
                 ok, fr = cam.read()
                 if not ok or fr is None:
-                    print("  e%d b%d r%d: GAGAL baca frame"
-                          % (exposure, pwm, rep), flush=True)
+                    print("  e%d b%d f%d r%d: GAGAL baca frame"
+                          % (exposure, pwm, focus, rep), flush=True)
                     continue
                 try:
                     import numpy as np
@@ -267,7 +286,7 @@ def main():
                 except Exception:
                     mean = -1.0
                 nama = ("m11_e%d_b%d_f%d_r%d.png"
-                        % (exposure, pwm, args.focus, rep))
+                        % (exposure, pwm, focus, rep))
                 path = os.path.join(args.photo_dir, nama)
                 cv2.imwrite(path, fr)
                 n_ok += 1
@@ -275,8 +294,8 @@ def main():
                 if mean < 10:
                     n_hitam += 1
                     flag = "  <-- FRAME HITAM! (mean %.1f)" % mean
-                print("  e%d b%d r%d: %s (gray-mean %.1f)%s"
-                      % (exposure, pwm, rep, nama, mean, flag), flush=True)
+                print("  e%d b%d f%d r%d: %s (gray-mean %.1f)%s"
+                      % (exposure, pwm, focus, rep, nama, mean, flag), flush=True)
     finally:
         try:
             cam.release()
@@ -365,8 +384,8 @@ def _print_metric_summary(csv_path):
         if err != err or gt != gt:
             continue
         f = r.get("photo_file", "?")
-        m = re.search(r"_e(-?\d+)_b(\d+)_f\d+_r\d+\.png$", f)
-        key = ("e%s/b%s" % m.groups()) if m else "?"
+        m = re.search(r"_e(-?\d+)_b(\d+)_f(\d+)_r\d+\.png$", f)
+        key = ("e%s/b%s/f%s" % m.groups()) if m else "?"
         d = combos.setdefault(key, {"lolos": 0, "n": 0, "mae": 0.0,
                                     "plateau": [], "edge": [], "gray": [],
                                     "esf": [], "sat": [], "fotos": {}})
@@ -381,47 +400,58 @@ def _print_metric_summary(csv_path):
         d["sat"].append(_f(r, "sat_frac"))
         d["fotos"][f] = d["fotos"].get(f, 0) + (1 if abs(err) <= _tol(gt) else 0)
     print("\n=== HASIL SWEEP METRIK 11/11 (MIC, GT VMS) ===")
-    print("  Target: plateau 90-105, edge_contrast 88-105, "
-          "gray_crop 5-12, sat_frac 0")
+    print("  Target SEMUA metrik: plateau 90-105, edge_contrast 88-105, "
+          "gray_crop 5-12, sat_frac 0, esf_width 1.5-2.5")
+    print("  Tujuan: cari kombinasi yang METRIK-nya terpenuhi semua — "
+          "total 11/11 TIDAK dipedulikan dulu (Eril, 6 Des).")
     def _med(vals):
         v = sorted(x for x in vals if x == x)
         if not v:
             return float("nan")
         n = len(v)
         return v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2.0
+    # Ranking: jumlah metrik terpenuhi (dari 5), lalu lolos.
+    ranked = []
     for key in sorted(combos):
         d = combos[key]
         pl, ec, gc = _med(d["plateau"]), _med(d["edge"]), _med(d["gray"])
         esf, sat = _med(d["esf"]), _med(d["sat"])
         n_foto = len(d["fotos"])
         n11 = sum(1 for v in d["fotos"].values() if v == 11)
-        kena = (_in_target("plateau", pl) and _in_target("edge_contrast", ec)
-                and _in_target("gray_crop", gc)
-                and _in_target("sat_frac", sat))
-        print("  %s: plateau %.1f%s edge %.1f%s gray %.1f%s esf %.2f | "
-              "lolos %d/%d (%d foto, %d foto 11/11) %s"
-              % (key, pl, " OK" if _in_target("plateau", pl) else " --",
+        met_ok = sum([_in_target("plateau", pl),
+                      _in_target("edge_contrast", ec),
+                      _in_target("gray_crop", gc),
+                      _in_target("sat_frac", sat),
+                      _in_target("esf_width_px", esf)])
+        ranked.append((key, met_ok, pl, ec, gc, esf, sat,
+                       d["lolos"], d["n"], n_foto, n11))
+    ranked.sort(key=lambda t: (-t[1], -t[7]))
+    for (key, met_ok, pl, ec, gc, esf, sat,
+         lolos, n, n_foto, n11) in ranked:
+        print("  %s: METRIK %d/5 | plateau %.1f%s edge %.1f%s gray %.1f%s "
+              "esf %.2f%s sat %.2f%s | lolos %d/%d (%d foto, %d foto 11/11)"
+              % (key, met_ok,
+                 pl, " OK" if _in_target("plateau", pl) else " --",
                  ec, " OK" if _in_target("edge_contrast", ec) else " --",
                  gc, " OK" if _in_target("gray_crop", gc) else " --",
-                 esf, d["lolos"], d["n"], n_foto, n11,
-                 "<== METRIK KENA TARGET" if kena else ""))
+                 esf, " OK" if _in_target("esf_width_px", esf) else " --",
+                 sat, " OK" if _in_target("sat_frac", sat) else " --",
+                 lolos, n, n_foto, n11))
     print("---")
-    kena_list = []
-    for key in sorted(combos):
-        d = combos[key]
-        pl, ec, gc = _med(d["plateau"]), _med(d["edge"]), _med(d["gray"])
-        sat = _med(d["sat"])
-        if (_in_target("plateau", pl) and _in_target("edge_contrast", ec)
-                and _in_target("gray_crop", gc)
-                and _in_target("sat_frac", sat)):
-            n11 = sum(1 for v in d["fotos"].values() if v == 11)
-            kena_list.append((key, n11, len(d["fotos"])))
-    if kena_list:
-        print("Kombinasi yang metriknya KENA TARGET:")
-        for key, n11, n_foto in kena_list:
-            print("  %s: %d/%d foto 11/11" % (key, n11, n_foto))
+    full = [t for t in ranked if t[1] == 5]
+    if full:
+        print("Kombinasi yang SEMUA METRIK-nya terpenuhi (5/5):")
+        for t in full:
+            print("  %s: lolos %d/%d (%d foto, %d foto 11/11)"
+                  % (t[0], t[7], t[8], t[9], t[10]))
     else:
-        print("TIDAK ADA kombinasi yang metriknya kena target semua.")
+        best = ranked[0] if ranked else None
+        if best:
+            print("TIDAK ADA kombinasi yang semua metriknya terpenuhi.")
+            print("Terbaik: %s dengan %d/5 metrik "
+                  "(plateau %.1f, edge %.1f, gray %.1f, esf %.2f, sat %.2f)"
+                  % (best[0], best[1], best[2], best[3], best[4],
+                     best[5], best[6]))
 
 
 if __name__ == "__main__":
