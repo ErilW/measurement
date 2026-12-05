@@ -11,8 +11,16 @@ Cara kerja di Windows:
     (Windows.UI.Notifications). TIDAK BUTUH dependency pip baru.
   - Toast berisi judul + pesan, bunyi alarm yang BERULANG (loop) sampai
     toast ditutup, dan tombol "Matikan Alarm".
+  - Toast memakai scenario="alarm" + duration="long": toast alarm TETAP
+    di layar sampai pengguna menutupnya (tidak turun sendiri setelah
+    beberapa detik seperti toast biasa), dan bunyi looping ikut berbunyi
+    selama toast masih di layar. Ini perilaku alarm yang benar menurut
+    dokumentasi toast Windows.
   - Bunyi alarm terikat ke toast: menekan tombol "Matikan Alarm" atau
     tombol X di toast menghentikan bunyi (toast di-dismiss).
+  - Nada alarm default: Looping.Alarm2 (lebih tajam dari Looping.Alarm).
+    Nada bisa dipilih lewat opsi CLI --alarm-tone (lihat bawah) atau
+    parameter tone= pada send_alarm().
   - Dijalankan lewat PowerShell tersembunyi (tanpa jendela console baru).
   - SEBELUM mengirim toast, AppID didaftarkan dulu (self-registration):
     Windows 11 MEMBUANG toast WinRT tanpa error kalau AppID-nya tidak
@@ -31,6 +39,12 @@ ditangkap di dalam, fallback ke bunyi beep (winsound) + print, lalu
 return False.
 
 Batasan jujur (jangan dijanjikan lebih dari ini):
+  - VOLUME bunyi toast mengikuti volume sistem Windows dan TIDAK BISA
+    diatur dari kode (toast tidak punya pengaturan volume). Kalau bunyi
+    masih terasa kecil, naikkan volume Windows dan cek Volume Mixer
+    bagian System Sounds. Nada Alarm2 dipilih karena lebih tajam dari
+    Alarm; kalau masih kurang menusuk, coba --alarm-tone Call atau
+    varian Alarm3..Alarm10 / Call2..Call10.
   - Kalau laptop dalam sleep S3 penuh, tidak ada kode yang jalan, jadi
     alarm baru bunyi setelah laptop bangun dan script selesai. Kalau
     layar mati/terkunci tapi laptop tetap nyala, toast + bunyi tetap jalan.
@@ -45,6 +59,8 @@ Test cepat di laptop Eril (Windows):
   python alarm_notify.py --register
     (cek registrasi AppID; harus "ok" atau "skip")
   python alarm_notify.py "Tes alarm" "Kalau toast ini muncul + bunyi, alarm jalan."
+  python alarm_notify.py --alarm-tone Call "Tes alarm" "Coba nada Call."
+    (pilih nada: Alarm, Alarm2..Alarm10, Call, Call2..Call10)
 """
 
 import os
@@ -54,7 +70,12 @@ import xml.sax.saxutils as _saxutils
 
 APP_ID = "Skripsi"
 SHORTCUT_NAME = "Skripsi.lnk"
-ALARM_SOUND = "ms-winsoundevent:Notification.Looping.Alarm"
+# Nada alarm default (lebih tajam/menusuk dari Looping.Alarm). Pilihan
+# lengkap: Alarm, Alarm2..Alarm10, Call, Call2..Call10 (lihat _TONE_CHOICES).
+DEFAULT_TONE = "Alarm2"
+ALARM_SOUND = "ms-winsoundevent:Notification.Looping." + DEFAULT_TONE
+_TONE_CHOICES = (["Alarm"] + ["Alarm%d" % i for i in range(2, 11)]
+                 + ["Call"] + ["Call%d" % i for i in range(2, 11)])
 DISMISS_LABEL = "Matikan Alarm"
 _MARKER_FILE = "skripsi_alarm_appid.txt"
 
@@ -65,7 +86,7 @@ _PS_TOAST = r'''
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime] | Out-Null
 $xmlText = @"
-<toast>
+<toast scenario="alarm" duration="long">
   <visual>
     <binding template="ToastGeneric">
       <text>{title}</text>
@@ -344,9 +365,26 @@ def ensure_app_id_registered(force=False):
         return "fail"
 
 
-def send_alarm(title, message):
+def _tone_to_sound(tone):
+    """Ubah nama nada (mis. 'Alarm2') jadi ms-winsoundevent untuk toast.
+
+    Nama tidak valid / kosong -> kembali ke nada default (Alarm2).
+    Tidak pernah melempar exception.
+    """
+    try:
+        t = (tone or "").strip()
+        if t not in _TONE_CHOICES:
+            t = DEFAULT_TONE
+        return "ms-winsoundevent:Notification.Looping." + t
+    except Exception:
+        return ALARM_SOUND
+
+
+def send_alarm(title, message, tone=None):
     """Kirim notifikasi alarm. Return True bila toast terkirim, False bila tidak.
 
+    tone: nama nada alarm ('Alarm', 'Alarm2'..'Alarm10', 'Call',
+    'Call2'..'Call10'); None/kosong/tidak valid -> nada default (Alarm2).
     Sebelum mengirim toast, AppID didaftarkan dulu (best effort; kalau
     registrasi gagal, toast tetap dicoba seperti biasa).
     Tidak pernah melempar exception: semua kegagalan ditangkap di dalam
@@ -367,7 +405,7 @@ def send_alarm(title, message):
             ps = _PS_TOAST.format(
                 title=_saxutils.escape(title),
                 message=_saxutils.escape(message),
-                sound=ALARM_SOUND,
+                sound=_tone_to_sound(tone),
                 dismiss_label=_saxutils.escape(DISMISS_LABEL),
                 app_id=APP_ID,
             )
@@ -396,10 +434,20 @@ def send_alarm(title, message):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] in ("--register", "register"):
+    import argparse
+    _p = argparse.ArgumentParser(
+        description="Tes / registrasi notifikasi alarm Windows.")
+    _p.add_argument("--register", action="store_true",
+                    help="Daftarkan AppID toast (buat shortcut Start Menu).")
+    _p.add_argument("--alarm-tone", default=DEFAULT_TONE,
+                    choices=_TONE_CHOICES,
+                    help="Nada alarm looping (default: %(default)s).")
+    _p.add_argument("title", nargs="?", default="Tes alarm")
+    _p.add_argument("message", nargs="?", default="Kalau toast ini muncul + bunyi, alarm jalan.")
+    _a = _p.parse_args()
+    if _a.register or _a.title == "register":
         print("registrasi AppID:", ensure_app_id_registered(force=True))
     else:
-        _t = sys.argv[1] if len(sys.argv) > 1 else "Tes alarm"
-        _m = sys.argv[2] if len(sys.argv) > 2 else "Kalau toast ini muncul + bunyi, alarm jalan."
         print("registrasi AppID:", ensure_app_id_registered())
-        print("alarm terkirim:", send_alarm(_t, _m))
+        print("alarm terkirim:", send_alarm(_a.title, _a.message,
+                                            tone=_a.alarm_tone))
