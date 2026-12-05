@@ -64,6 +64,11 @@ import sys
 import tempfile
 import time
 
+try:
+    from alarm_notify import send_alarm
+except ImportError:  # alarm_notify.py tidak ada: script tetap jalan, tanpa alarm
+    send_alarm = None
+
 import cv2
 import numpy as np
 
@@ -956,7 +961,14 @@ def main():
     ap.add_argument("--keep-work", action="store_true",
                     help="jangan hapus folder kerja sementara (crop + "
                          "hasil SR) setelah selesai")
+    ap.add_argument("--alarm", action="store_true",
+                    help="bunyi alarm Windows (toast + bunyi looping) saat "
+                         "script selesai atau dibatalkan; matikan lewat "
+                         "tombol di notifikasi")
     args = ap.parse_args()
+    def _alarm(title, msg):
+        if args.alarm and send_alarm is not None:
+            send_alarm(title, msg)
 
     model = "realesrgan" if args.model == "real-esrgan" else args.model
     wanted = MODELS_ALL if model == "all" else [model]
@@ -971,6 +983,7 @@ def main():
     img = cv2.imread(photo_path)
     if img is None:
         print(f"GAGAL baca foto: {photo_path}")
+        _alarm("Ukur foto dibatalkan", "Gagal baca foto.")
         return 2
     h, w = img.shape[:2]
     mmpp = MMPP_W_PLAT_4K / (w / 3840.0)
@@ -994,6 +1007,7 @@ def main():
         append_skip_row(out_csv, photo_file, "SEMUA",
                         f"deteksi gagal: {exc}", round(time.time() - t0, 1))
         print(f"(dicatat di {out_csv})")
+        _alarm("Ukur foto dibatalkan", "Deteksi 11/11 gagal.")
         return 1
     print(f"deteksi OK: {det_info}")
     crops = extract_crops(gray, holes)
@@ -1002,6 +1016,7 @@ def main():
         print(f"GAGAL crop untuk: {missing}")
         append_skip_row(out_csv, photo_file, "SEMUA",
                         f"crop gagal: {missing}", round(time.time() - t0, 1))
+        _alarm("Ukur foto dibatalkan", "Crop lubang tidak lengkap.")
         return 1
 
     work_tmp = tempfile.mkdtemp(prefix="ukur_model_", dir=script_dir)
@@ -1088,6 +1103,14 @@ def main():
             print(f"{m.upper()}: lolos {s['lolos']}/11 ({kata}; "
                   f"bias {s['bias']:+.4f}, MAE {s['mae']:.4f})")
     print(f"Hasil ditambah ke: {out_csv}")
+    _bagian = []
+    if lolos_raw is not None:
+        _bagian.append("RAW %d/11" % lolos_raw)
+    for m in wanted:
+        if m != "raw" and m in results:
+            _bagian.append("%s %d/11" % (m.upper(), results[m][1]["lolos"]))
+    _alarm("Ukur foto selesai",
+           " | ".join(_bagian) if _bagian else "Tidak ada model yang jalan.")
     return 0
 
 
