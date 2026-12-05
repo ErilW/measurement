@@ -36,9 +36,11 @@ Konteks (mengikat):
 Varian per lubang (semua dari crop yang SAMA; kalibrasi hanya mengubah mm/px):
   - Tepi (edge): otsu, canny, zernike-approx (aproksimasi sub-pixel,
     BUKAN momen penuh — lihat komentar edge_zernike_approx).
-  - Pasang (fitting): mic, mcc, kasa (Kasa algebraic LS), area.
+  - Pasang (fitting): mic, mcc, kasa (Kasa algebraic LS), area, ransac
+    (RANSAC 3-point/circumcircle + refit Kasa pada inlier; deterministik,
+    seed 0 — otomatis seperti operator VMS yang pilih 3 titik bagus).
   - Kalibrasi: wplat, bottom.
-  Total 3 x 4 x 2 = 24 varian diameter (mm) + 24 kolom error.
+  Total 3 x 5 x 2 = 30 varian diameter (mm) + 30 kolom error.
 
 Metrik citra per lubang — prediktor UTAMA (bebas GT, dipakai untuk
 korelasi/mediasi): gray_crop, r50_px (jari-jari mentah 50% tepi, px),
@@ -106,7 +108,7 @@ RESOLUTION_BY_WIDTH = {w: label for w, _h, label in RESOLUTIONS}
 CROP_FACTOR = 3.1  # sisi crop = 3.1 x diameter px terdeteksi
 
 EDGES = ["otsu", "canny", "zernike-approx"]
-FITS = ["mic", "mcc", "kasa", "area"]
+FITS = ["mic", "mcc", "kasa", "area", "ransac"]
 CALIBS = ["wplat", "bottom"]
 
 # Folder foto default mode ALL-IN (dicoba berurutan; yang pertama ada dan
@@ -824,6 +826,87 @@ def fit_area(contour, mask=None, use_mask=False):
     return 2.0 * float(math.sqrt(area / math.pi))
 
 
+def _circle_3pts(p1, p2, p3):
+    """Lingkaran lewat 3 titik (circumcircle). Kembalikan (cx, cy, r)
+    atau None bila titik hampir segaris."""
+    (x1, y1), (x2, y2), (x3, y3) = p1, p2, p3
+    d = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
+    if abs(d) < 1e-9:
+        return None
+    ux = ((x1 ** 2 + y1 ** 2) * (y2 - y3) +
+          (x2 ** 2 + y2 ** 2) * (y3 - y1) +
+          (x3 ** 2 + y3 ** 2) * (y1 - y2)) / d
+    uy = ((x1 ** 2 + y1 ** 2) * (x3 - x2) +
+          (x2 ** 2 + y2 ** 2) * (x1 - x3) +
+          (x3 ** 2 + y3 ** 2) * (x2 - x1)) / d
+    r = math.hypot(x1 - ux, y1 - uy)
+    if not np.isfinite(r) or r <= 0:
+        return None
+    return ux, uy, r
+
+
+def fit_ransac(points, n_iter=200, thresh_px=1.0, seed=0):
+    """RANSAC circle fit (3-point / circumcircle + refit Kasa).
+
+    Cara kerja (ala VMS, tapi otomatis): acak triplet titik tepi,
+    fit lingkaran lewat ketiganya (circumcircle), hitung berapa titik
+    tepi yang cocok dengan lingkaran itu (inlier: jarak ke lingkaran
+    <= thresh_px). Ulangi n_iter kali, ambil lingkaran dengan inlier
+    terbanyak, lalu refit Kasa pakai inlier-nya saja supaya akurat.
+
+    Kenapa ini ada: operator VMS klik 3 titik BAGUS di tepi (hindari
+    bagian cacat) — RANSAC melakukan hal yang sama secara otomatis:
+    triplet yang kena bagian cacat (mis. tepi utara L01 yang menjorok)
+    punya inlier sedikit dan kalah; triplet yang bagus menang.
+    Hasilnya rata-rata seperti Kasa (tahan satu arah cacat) TAPI
+    tidak ikut kegedean sistematis seperti Kasa, karena titik outlier
+    (termasuk yang bikin mask kegedean) dibuang.
+
+    Deterministik: seed tetap (0) supaya foto yang sama selalu
+    memberi hasil yang sama (reprodusibel, penting buat skripsi).
+
+    Kembalikan diameter_px atau None bila gagal."""
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    n = len(pts)
+    if n < 3:
+        return None
+    rng = np.random.default_rng(seed)
+    # Perkiraan jari-jari kasar (median jarak ke centroid) untuk
+    # menolak lingkaran yang jelas tidak masuk akal.
+    cen = pts.mean(axis=0)
+    r_med = float(np.median(np.hypot(pts[:, 0] - cen[0],
+                                     pts[:, 1] - cen[1])))
+    if not np.isfinite(r_med) or r_med <= 0:
+        return None
+    best = None
+    for _ in range(int(n_iter)):
+        idx = rng.choice(n, 3, replace=False)
+        c = _circle_3pts(pts[idx[0]], pts[idx[1]], pts[idx[2]])
+        if c is None:
+            continue
+        cx, cy, r = c
+        if r < 0.3 * r_med or r > 3.0 * r_med:
+            continue
+        dist = np.abs(np.hypot(pts[:, 0] - cx, pts[:, 1] - cy) - r)
+        inl = int((dist <= thresh_px).sum())
+        if best is None or inl > best[3]:
+            best = (cx, cy, r, inl)
+    if best is None:
+        return None
+    cx, cy, r, _n_inl = best
+    # Refit Kasa pada inlier saja (standar RANSAC: perhalus model).
+    dist = np.abs(np.hypot(pts[:, 0] - cx, pts[:, 1] - cy) - r)
+    inl_pts = pts[dist <= thresh_px]
+    if len(inl_pts) >= 3:
+        try:
+            d_refit = fit_kasa(inl_pts)
+            if d_refit is not None and np.isfinite(d_refit) and d_refit > 0:
+                return float(d_refit)
+        except Exception:
+            pass
+    return 2.0 * float(r)
+
+
 def contour_points(contour):
     """Kontur OpenCV -> array titik (N, 2) float32 untuk MCC/Kasa."""
     if contour is None:
@@ -929,6 +1012,12 @@ def measure_hole(crop, ccx, ccy, gt_mm, mmpp_wplat, mmpp_bottom,
         except Exception as exc:  # noqa: BLE001
             notes.append(f"fit_kasa_{edge}_failed:{exc}")
             diameters["kasa"] = None
+        try:
+            diameters["ransac"] = (fit_ransac(pts)
+                                   if pts is not None else None)
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"fit_ransac_{edge}_failed:{exc}")
+            diameters["ransac"] = None
         try:
             diameters["area"] = (fit_area(cont, mask, use_mask=(edge == "otsu"))
                                  if (cont is not None or mask is not None)

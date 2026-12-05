@@ -87,7 +87,7 @@ IMAGE_METRICS = ["r50_px", "esf_width_px", "plateau", "dark_level",
 # Nama lama (CSV lama): "plateau_bright" = "plateau"; "esf_shift_mm"/"esf_shift_px"
 # (nama lama) = "esf_shift_vs_gt_mm"/"esf_shift_vs_gt_px" — ditangani sebagai
 # alias diagnostik saja di siapkan_df(), tidak pernah jadi prediktor.
-FITS = ["mic", "mcc", "kasa", "area"]
+FITS = ["mic", "mcc", "kasa", "area", "ransac"]
 EDGES = ["otsu", "canny", "zernike-approx"]
 CALIBS = ["wplat", "bottom"]
 
