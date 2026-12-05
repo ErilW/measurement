@@ -1,23 +1,37 @@
-"""Tes repeatability setting yang DIKUNCI di 4L — exposure + PWM + focus FIXED.
+"""Tes repeatability setting yang DIKUNCI — exposure + PWM + focus FIXED.
 
-Eril: kunci satu setting (yang benar-benar 11/11, atau yang paling dekat)
-dan tes repeatability langsung lewat kamera. Dua setting terbaik sweep v3
-4L (tidak ada yang 11/11 — yang terbaik cuma 10/11 dan 28/33):
-  (-3, 32, 492)   agregat terbaik: 28/33, MAE 0,098 (3 foto)
-  (-3, 16, 504)   foto tunggal terbaik: 10/11, MAE 0,094 (1 foto)
-Focus DIKUNCI (tidak di-peak-find) karena nilai ini SUDAH dari sweep 4L.
-Kalau combo tidak diberi focus (cuma exposure,PWM), focus dicari lagi
-(peak-find 3 level di sekitar --focus-center) seperti sebelumnya.
-Sat 0, contrast 33. Resolusi bisa dipilih (--resolution 4K/1080/720/2K,
-default 4K). mm/px TIDAK dipakai di sini (cuma motret); waktu ngukur
-nanti pakai: python measure_eda.py D:/repeat_4l --mm-px 0.09083
-(atau --mm-px sesuai resolusi bila ukur per resolusi — measure_eda
-men-scale otomatis dari nilai 4K).
+Eril (6 Des 2026): kunci setting terbaik dan tes repeatability langsung
+lewat kamera, di 10L DAN 4L, setting terbaik DAN terburuk.
+  10L (sweep 2, 7701 foto) — terbaik:
+    (-2, 16, 448)   58/66 = 87,9%, MAE 0,080 (satu-satunya yang r1+r2 11/11)
+    (-4, 64, 442)   37/44 = 84,1%, MAE 0,080
+    (-2, 16, 446)   55/66 = 83,3%, MAE 0,091
+    (-2, 16, 468)   54/66 = 81,8%, MAE 0,094
+    (-2, 16, 466)   53/66 = 80,3%, MAE 0,087
+  10L — terburuk (semua e-1, overexposed, 0% lolos):
+    (-1, 255, 432)  0/22, MAE 1,122
+    (-1, 255, 434)  0/22, MAE 1,070
+    (-1, 255, 436)  0/55, MAE 1,008
+    (-1, 255, 438)  0/66, MAE 0,977
+    (-1, 192, 436)  0/44, MAE 0,964
+  4L (sweep v3, 2401 foto) — terbaik (tidak ada 11/11 di 4L):
+    (-3, 32, 492)   agregat terbaik: 28/33, MAE 0,098
+    (-3, 16, 504)   foto tunggal terbaik: 10/11, MAE 0,094
+Focus DIKUNCI (nilai sudah dari sweep, tidak peak-find). Kalau combo
+tidak diberi focus (cuma exposure,PWM), focus dicari lagi (peak-find
+3 level di sekitar --focus-center). Sat 0, contrast 33. Resolusi bisa
+dipilih (--resolution 4K/1080/720/2K, default 4K). Prefix nama foto
+bisa dipilih (--prefix rep10l / rep4l, default rep4l). mm/px TIDAK
+dipakai di sini (cuma motret); waktu ngukur nanti pakai measure_eda.py
+dengan --mm-px 0.11592 (10L) atau 0.09083 (4L).
 
 Pakai:
   python test_repeat_4l.py --dry-run
-  python test_repeat_4l.py                       (2 setting x 5 ulang = 10 foto)
-  python test_repeat_4l.py --repeats 3 --photo-dir D:/repeat_4l
+  python test_repeat_4l.py                       (default: 2 setting 4L, 10 foto)
+  python test_repeat_4l.py --combos="-2,16,448;-4,64,442;-2,16,446;-2,16,468;-2,16,466" --prefix rep10l --photo-dir D:/repeat_10l_best
+      (5 setting terbaik 10L x 5 ulang = 25 foto)
+  python test_repeat_4l.py --combos="-1,255,432;-1,255,434;-1,255,436;-1,255,438;-1,192,436" --prefix rep10l --photo-dir D:/repeat_10l_worst
+      (5 setting terburuk 10L x 5 ulang = 25 foto)
   python test_repeat_4l.py --combos "-3,32,492"  (cuma 1 setting)
   python test_repeat_4l.py --combos "-2,16"      (tanpa focus -> peak-find)
   python test_repeat_4l.py --resolution 720      (uji di 720p)
@@ -227,6 +241,9 @@ def main():
         description="Tes repeatability setting yang DIKUNCI di 4L.")
     ap.add_argument("--photo-dir", default="D:/repeat_4l",
                     help="folder output foto (default D:/repeat_4l)")
+    ap.add_argument("--prefix", default="rep4l",
+                    help="prefix nama foto (default rep4l; pakai rep10l "
+                         "untuk tes 10L supaya tidak campur dengan foto 4L)")
     ap.add_argument("--repeats", type=int, default=5,
                     help="berapa foto per setting (default 5)")
     ap.add_argument("--resolution", default="4K",
@@ -255,7 +272,8 @@ def main():
         return 1
     width, height = RESOLUTIONS[args.resolution]
     total = len(combos) * args.repeats
-    print("REPEATABILITY 4L — setting DIKUNCI (focus fixed, bukan peak-find)")
+    print("REPEATABILITY — setting DIKUNCI (focus fixed, bukan peak-find)")
+    print("  prefix foto         : %s" % args.prefix)
     print("  setting (exposure, PWM, focus): %s" % (combos,))
     print("  resolusi            : %s (%dx%d)" % (args.resolution, width, height))
     print("  sat %d, contrast %d" % (SAT, CONTRAST))
@@ -349,8 +367,8 @@ def main():
                         fr, cv2.COLOR_BGR2GRAY)))
                 except Exception:
                     mean = -1.0
-                nama = ("rep4l_e%d_b%d_f%d_r%d.png"
-                        % (exposure, pwm, best_f, rep))
+                nama = ("%s_e%d_b%d_f%d_r%d.png"
+                        % (args.prefix, exposure, pwm, best_f, rep))
                 path = os.path.join(args.photo_dir, nama)
                 cv2.imwrite(path, fr)
                 n_ok += 1

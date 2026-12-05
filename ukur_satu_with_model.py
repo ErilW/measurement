@@ -99,7 +99,149 @@ CLEAN_TIERS = {"edsr": ("EDSR", "baseline"),
                "realesrgan": ("Real-ESRGAN", "")}
 CSV_COLUMNS = ["photo_file", "model", "scale", "hole_id", "d_mm", "gt_mm",
                "err_mm", "pass", "bias", "mae", "sd", "maxae", "lolos",
-               "lolos_raw", "delta_lolos", "status", "seconds", "catatan"]
+               "lolos_raw", "delta_lolos", "status", "seconds", "catatan",
+               "gpu_name", "gpu_mem_used_MB", "gpu_mem_total_MB",
+               "gpu_util_pct", "cpu_pct", "ram_used_MB", "ram_total_MB",
+               "proc_rss_MB"]
+
+
+# ---------------------------------------------------------------------------
+# Resource snapshot — CPU / GPU / RAM (Eril, 6 Des 2026)
+# Log pemakaian resource dicatat per model di CSV (kolom gpu_*, cpu_pct,
+# ram_*, proc_rss_MB) dan diprint ke console, supaya kelihatan apakah
+# model jalan di GPU atau jatuh ke CPU, dan berapa RAM/VRAM yang dipakai.
+# Semua pembacaan defensif (try/except): bila psutil/torch/nvidia-smi
+# tidak ada, kolom diisi "" dan script tetap jalan.
+# ---------------------------------------------------------------------------
+def _nvidia_smi_query():
+    """Baca GPU lewat nvidia-smi (tanpa torch). Kembalikan dict atau {}."""
+    try:
+        import subprocess
+        out = subprocess.run(
+            ["nvidia-smi",
+             "--query-gpu=name,memory.used,memory.total,utilization.gpu",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=15)
+        if out.returncode != 0 or not out.stdout.strip():
+            return {}
+        parts = [p.strip() for p in out.stdout.strip().splitlines()[0].split(",")]
+        if len(parts) < 4:
+            return {}
+        return {"gpu_name": parts[0],
+                "gpu_mem_used_MB": float(parts[1]),
+                "gpu_mem_total_MB": float(parts[2]),
+                "gpu_util_pct": float(parts[3])}
+    except Exception:
+        return {}
+
+
+def resource_snapshot():
+    """Snapshot CPU/GPU/RAM saat ini. Kembalikan dict string/angka
+    ("" bila tidak bisa dibaca). Tidak pernah raise."""
+    res = {"gpu_name": "", "gpu_mem_used_MB": "", "gpu_mem_total_MB": "",
+           "gpu_util_pct": "", "cpu_pct": "", "ram_used_MB": "",
+           "ram_total_MB": "", "proc_rss_MB": ""}
+    # --- GPU: torch dulu (paling akurat untuk VRAM proses ini) ---
+    try:
+        import torch
+        if torch.cuda.is_available():
+            try:
+                idx = torch.cuda.current_device()
+                props = torch.cuda.get_device_properties(idx)
+                res["gpu_name"] = props.name
+                res["gpu_mem_total_MB"] = round(
+                    props.total_memory / 1048576.0, 1)
+                # VRAM yang dipakai proses ini (allocated + reserved).
+                res["gpu_mem_used_MB"] = round(
+                    torch.cuda.memory_reserved(idx) / 1048576.0, 1)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    # --- GPU: nvidia-smi sebagai pelengkap/pengganti torch ---
+    smi = _nvidia_smi_query()
+    if smi:
+        if not res["gpu_name"]:
+            res["gpu_name"] = smi.get("gpu_name", "")
+        if not res["gpu_mem_total_MB"]:
+            res["gpu_mem_total_MB"] = smi.get("gpu_mem_total_MB", "")
+        # nvidia-smi = VRAM total GPU (semua proses); pakai itu bila
+        # torch tidak memberi angka.
+        if not res["gpu_mem_used_MB"]:
+            res["gpu_mem_used_MB"] = smi.get("gpu_mem_used_MB", "")
+        if not res["gpu_util_pct"]:
+            res["gpu_util_pct"] = smi.get("gpu_util_pct", "")
+    # --- CPU + RAM: psutil bila ada ---
+    try:
+        import psutil
+        try:
+            res["cpu_pct"] = round(psutil.cpu_percent(interval=0.1), 1)
+        except Exception:
+            pass
+        try:
+            vm = psutil.virtual_memory()
+            res["ram_used_MB"] = round(
+                (vm.total - vm.available) / 1048576.0, 1)
+            res["ram_total_MB"] = round(vm.total / 1048576.0, 1)
+        except Exception:
+            pass
+        try:
+            res["proc_rss_MB"] = round(
+                psutil.Process(os.getpid()).memory_info().rss / 1048576.0, 1)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return res
+
+
+def print_resource_check():
+    """Cek GPU/CPU/RAM di awal run (Eril: 'check gpu juga'). Print
+    ringkas ke console; tidak menghentikan run bila GPU tidak ada."""
+    res = resource_snapshot()
+    if res["gpu_name"]:
+        print(f"GPU: {res['gpu_name']} | VRAM total "
+              f"{res['gpu_mem_total_MB']} MB | terpakai "
+              f"{res['gpu_mem_used_MB']} MB | util "
+              f"{res['gpu_util_pct']}%")
+    else:
+        print("GPU: TIDAK TERDETEKSI (torch.cuda / nvidia-smi tidak ada) — "
+              "model SR akan jatuh ke CPU (lambat) atau di-skip.")
+    if res["ram_total_MB"]:
+        print(f"RAM: total {res['ram_total_MB']} MB | terpakai "
+              f"{res['ram_used_MB']} MB | proses ini "
+              f"{res['proc_rss_MB']} MB | CPU {res['cpu_pct']}%")
+    else:
+        print("RAM/CPU: psutil tidak ada — install 'pip install psutil' "
+              "supaya log RAM/CPU terisi.")
+    return res
+
+
+def _res_str(res, key):
+    """Nilai resource untuk CSV (string, '' bila kosong)."""
+    if not res:
+        return ""
+    v = res.get(key, "")
+    return "" if v == "" or v is None else str(v)
+
+
+def _print_res_line(model, res):
+    """Satu baris resource per model ke console (masuk log)."""
+    if not res:
+        return
+    parts = []
+    if res.get("gpu_name"):
+        parts.append(f"GPU {res['gpu_name']} "
+                     f"{res['gpu_mem_used_MB']}/{res['gpu_mem_total_MB']} MB"
+                     + (f" util {res['gpu_util_pct']}%" if res.get("gpu_util_pct") else ""))
+    if res.get("ram_total_MB"):
+        parts.append(f"RAM {res['ram_used_MB']}/{res['ram_total_MB']} MB")
+    if res.get("cpu_pct"):
+        parts.append(f"CPU {res['cpu_pct']}%")
+    if res.get("proc_rss_MB"):
+        parts.append(f"proses {res['proc_rss_MB']} MB")
+    if parts:
+        print(f"  [resource {model.upper()}] " + " | ".join(parts))
 
 
 # ---------------------------------------------------------------------------
@@ -853,14 +995,16 @@ def print_model_table(photo_file, model, measured, summ, lolos_raw):
 # CSV (append)
 # ---------------------------------------------------------------------------
 def append_csv(csv_path, photo_file, model, scale, measured, summ,
-               lolos_raw, seconds, status="ok", catatan=""):
+               lolos_raw, seconds, status="ok", catatan="", res=None):
     """Tulis 11 baris detail + 1 baris ringkasan (append; header hanya
-    bila file baru/kosong)."""
+    bila file baru/kosong). Resource (CPU/GPU/RAM) dicatat di baris
+    RINGKASAN saja; baris per lubang dikosongkan."""
     need_header = (not os.path.isfile(csv_path)
                    or os.path.getsize(csv_path) == 0)
     delta = (summ["lolos"] - lolos_raw
              if (summ["lolos"] is not None and lolos_raw is not None)
              else "")
+    res = res or {}
     with open(csv_path, "a", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
         if need_header:
@@ -875,7 +1019,11 @@ def append_csv(csv_path, photo_file, model, scale, measured, summ,
                             "pass": 0, "bias": "", "mae": "", "sd": "",
                             "maxae": "", "lolos": "", "lolos_raw": "",
                             "delta_lolos": "", "status": st,
-                            "seconds": seconds, "catatan": catatan})
+                            "seconds": seconds, "catatan": catatan,
+                            "gpu_name": "", "gpu_mem_used_MB": "",
+                            "gpu_mem_total_MB": "", "gpu_util_pct": "",
+                            "cpu_pct": "", "ram_used_MB": "",
+                            "ram_total_MB": "", "proc_rss_MB": ""})
             else:
                 err = d_mm - gt
                 w.writerow({"photo_file": photo_file, "model": model,
@@ -886,7 +1034,11 @@ def append_csv(csv_path, photo_file, model, scale, measured, summ,
                             "bias": "", "mae": "", "sd": "", "maxae": "",
                             "lolos": "", "lolos_raw": "", "delta_lolos": "",
                             "status": "ok", "seconds": seconds,
-                            "catatan": catatan})
+                            "catatan": catatan,
+                            "gpu_name": "", "gpu_mem_used_MB": "",
+                            "gpu_mem_total_MB": "", "gpu_util_pct": "",
+                            "cpu_pct": "", "ram_used_MB": "",
+                            "ram_total_MB": "", "proc_rss_MB": ""})
         w.writerow({"photo_file": photo_file, "model": model, "scale": scale,
                     "hole_id": "RINGKASAN", "d_mm": "", "gt_mm": "",
                     "err_mm": "", "pass": "",
@@ -895,13 +1047,23 @@ def append_csv(csv_path, photo_file, model, scale, measured, summ,
                     "lolos": summ["lolos"],
                     "lolos_raw": lolos_raw if lolos_raw is not None else "",
                     "delta_lolos": delta, "status": status,
-                    "seconds": seconds, "catatan": catatan})
+                    "seconds": seconds, "catatan": catatan,
+                    "gpu_name": _res_str(res, "gpu_name"),
+                    "gpu_mem_used_MB": _res_str(res, "gpu_mem_used_MB"),
+                    "gpu_mem_total_MB": _res_str(res, "gpu_mem_total_MB"),
+                    "gpu_util_pct": _res_str(res, "gpu_util_pct"),
+                    "cpu_pct": _res_str(res, "cpu_pct"),
+                    "ram_used_MB": _res_str(res, "ram_used_MB"),
+                    "ram_total_MB": _res_str(res, "ram_total_MB"),
+                    "proc_rss_MB": _res_str(res, "proc_rss_MB")})
 
 
-def append_skip_row(csv_path, photo_file, model, reason, seconds=0.0):
+def append_skip_row(csv_path, photo_file, model, reason, seconds=0.0,
+                    res=None):
     """Satu baris ringkasan untuk model yang di-skip."""
     need_header = (not os.path.isfile(csv_path)
                    or os.path.getsize(csv_path) == 0)
+    res = res or {}
     with open(csv_path, "a", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
         if need_header:
@@ -911,7 +1073,15 @@ def append_skip_row(csv_path, photo_file, model, reason, seconds=0.0):
                     "gt_mm": "", "err_mm": "", "pass": "", "bias": "",
                     "mae": "", "sd": "", "maxae": "", "lolos": "",
                     "lolos_raw": "", "delta_lolos": "", "status": "skip",
-                    "seconds": seconds, "catatan": reason})
+                    "seconds": seconds, "catatan": reason,
+                    "gpu_name": _res_str(res, "gpu_name"),
+                    "gpu_mem_used_MB": _res_str(res, "gpu_mem_used_MB"),
+                    "gpu_mem_total_MB": _res_str(res, "gpu_mem_total_MB"),
+                    "gpu_util_pct": _res_str(res, "gpu_util_pct"),
+                    "cpu_pct": _res_str(res, "cpu_pct"),
+                    "ram_used_MB": _res_str(res, "ram_used_MB"),
+                    "ram_total_MB": _res_str(res, "ram_total_MB"),
+                    "proc_rss_MB": _res_str(res, "proc_rss_MB")})
 
 
 # ---------------------------------------------------------------------------
@@ -1000,6 +1170,10 @@ def main():
           f"mm/px w_plat {mmpp:.5f}"
           + ("  (override --mm-px)" if args.mm_px is not None else ""))
 
+    # Cek GPU/CPU/RAM di awal (Eril: 'check gpu juga'; log pemakaian
+    # CPU/GPU/RAM dicatat per model di CSV).
+    print_resource_check()
+
     # Lokasi kode SR.
     repo_root, sr_engine_dir = locate_ui_engine(script_dir, args.sr_root)
     clean_root = locate_clean_root(script_dir, args.clean_root)
@@ -1043,8 +1217,11 @@ def main():
                     summ = summarize(measured)
                     lolos_raw = summ["lolos"]
                     print_model_table(photo_file, m, measured, summ, None)
+                    res_m = resource_snapshot()
+                    _print_res_line(m, res_m)
                     append_csv(out_csv, photo_file, m, 1, measured, summ,
-                               None, round(time.time() - t_m, 1))
+                               None, round(time.time() - t_m, 1),
+                               res=res_m)
                     results[m] = (measured, summ)
                 elif m == "bicubic":
                     try:
@@ -1054,16 +1231,20 @@ def main():
                               for lid, g in crops.items()}
                     except Exception as exc:  # noqa: BLE001
                         print(f"BICUBIC gagal: {exc}")
+                        res_m = resource_snapshot()
                         append_skip_row(
                             out_csv, photo_file, m, f"bicubic gagal: {exc}",
-                            round(time.time() - t_m, 1))
+                            round(time.time() - t_m, 1), res=res_m)
                         continue
                     measured = measure_crops(up, float(SR_SCALE), mmpp)
                     summ = summarize(measured)
                     print_model_table(photo_file, m, measured, summ,
                                       lolos_raw)
+                    res_m = resource_snapshot()
+                    _print_res_line(m, res_m)
                     append_csv(out_csv, photo_file, m, SR_SCALE, measured,
-                               summ, lolos_raw, round(time.time() - t_m, 1))
+                               summ, lolos_raw, round(time.time() - t_m, 1),
+                               res=res_m)
                     results[m] = (measured, summ)
                 else:
                     up_gray, info = upscale_model(
@@ -1071,23 +1252,29 @@ def main():
                         args.timeout, args.offline)
                     if up_gray is None:
                         print(f"\n=== {m.upper()} DILEWATI: {info} ===")
+                        res_m = resource_snapshot()
                         append_skip_row(out_csv, photo_file, m, info,
-                                        round(time.time() - t_m, 1))
+                                        round(time.time() - t_m, 1),
+                                        res=res_m)
                         continue
                     print(f"\n[{m.upper()} via {info}]")
                     measured = measure_crops(up_gray, float(SR_SCALE), mmpp)
                     summ = summarize(measured)
                     print_model_table(photo_file, m, measured, summ,
                                       lolos_raw)
+                    res_m = resource_snapshot()
+                    _print_res_line(m, res_m)
                     append_csv(out_csv, photo_file, m, SR_SCALE, measured,
-                               summ, lolos_raw, round(time.time() - t_m, 1))
+                               summ, lolos_raw, round(time.time() - t_m, 1),
+                               res=res_m)
                     results[m] = (measured, summ)
             except Exception as exc:  # noqa: BLE001
                 print(f"\n=== {m.upper()} GAGAL (tidak menghentikan run): "
                       f"{type(exc).__name__}: {exc} ===")
+                res_m = resource_snapshot()
                 append_skip_row(out_csv, photo_file, m,
                                 f"gagal: {type(exc).__name__}: {exc}",
-                                round(time.time() - t_m, 1))
+                                round(time.time() - t_m, 1), res=res_m)
                 continue
     finally:
         if not args.keep_work:
