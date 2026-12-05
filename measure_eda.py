@@ -22,11 +22,13 @@ Konteks (mengikat):
     dan mm/px SELALU mengikuti lebar citra aktual (mm/px 4K x 3840 /
     lebar), bukan asumsi 4K.
   - Nama file membawa setting:
-    {n}[_{RES}]_f{focus}_c{contrast}_s{sat}_e{exposure}.png
-    (mis. 4_4K_f444_c255_s0_e-6.png; brightness dan zoom TIDAK ada di
-    nama). RES di {4K, 2K, 1080, 720}; file tanpa tag RES diinfer dari
-    lebar citra aktual (3840->4K, 2560->2K, 1920->1080, 1280->720;
-    lebar lain -> label 'WxH', pengukuran tetap jalan).
+    {n}[_{RES}]_f{focus}_c{contrast}_s{sat}_e{exposure}[_b{pwm}][_r{rep}].png
+    (mis. 4_4K_f444_c255_s0_e-6_b128_r1.png; b128 = PWM lampu 128 dari
+    sweep v2; file v1 tanpa _b berarti lampu 24V penuh tanpa kontrol
+    PWM, kolom brightness kosong). RES di {4K, 2K, 1080, 720}; file
+    tanpa tag RES diinfer dari lebar citra aktual (3840->4K, 2560->2K,
+    1920->1080, 1280->720; lebar lain -> label 'WxH', pengukuran tetap
+    jalan). Kolom `brightness` (PWM 0-255) dicatat per foto dari tag _b.
   - Ground truth = VMS (SmartScope PT XYZ). GT dipakai HANYA untuk skor
     (error = terukur - GT), TIDAK PERNAH untuk mengoreksi pengukuran.
   - Skrip ini TIDAK menghapus/mengubah foto input apa pun.
@@ -134,6 +136,8 @@ ALL_IN_EPILOG = """MODE ALL-IN (tanpa argumen):
       plus esf_shift_vs_gt_px/mm sebagai diagnostik skor saja.
     - Kolom resolution + width_px per foto (tag nama file atau lebar
       citra aktual); mm/px mengikuti lebar citra aktual, bukan asumsi 4K.
+    - Kolom brightness per foto (PWM lampu 0-255 dari tag _b di nama file;
+      kosong untuk foto v1 tanpa tag _b — lampu 24V penuh tanpa PWM).
     - Output: eda_measurements.csv di sebelah script ini.
   Anti-timpa: bila file output sudah ada, script TIDAK menimpa diam-diam —
   nama output diberi akhiran stempel waktu
@@ -154,31 +158,39 @@ def tol(gt):
     return 0.05 if gt < 5 else (0.1 if gt <= 10 else 0.2)
 
 
-# Nama file: {n}[_{RES}]_f{focus}_c{contrast}_s{sat}_e{exposure}[_r{rep}].png
-# RES opsional di {4K, 2K, 1080, 720} (mis. 4_4K_f444_c255_s0_e-6_r1.png);
+# Nama file: {n}[_{RES}]_f{focus}_c{contrast}_s{sat}_e{exposure}[_b{pwm}][_r{rep}].png
+# RES opsional di {4K, 2K, 1080, 720} (mis. 4_4K_f444_c255_s0_e-6_b128_r1.png);
+# _b{pwm} opsional = PWM lampu 0-255 dari sweep v2 (file v1 tanpa _b berarti
+# lampu 24V penuh tanpa kontrol PWM, brightness kosong);
 # _r{rep} ulangan (repeats) WAJIB diakomodasi — semua foto sweep punya
 # _r1/_r2 (repeats=2). PERBAIKAN 5 Des 2026: regex lama tidak punya
 # _r{rep} sehingga SEMUA foto sweep gagal match dan kolom setting
 # (focus/contrast/saturation/exposure) kosong di CSV — analisis EDA
-# tidak bisa mengaitkan setting kamera dengan bias. Jangan diulang.
+# tidak bisa mengaitkan setting kamera dengan bias. Jangan diulang:
+# SETIAP tag opsional (_b dan _r) HARUS ada di regex dan diuji pada
+# semua format nama file (dengan/tanpa RES, dengan/tanpa _b, dengan/
+# tanpa _r) sebelum script dipakai.
 # File tanpa tag RES dianggap 4K (lihat resolve_resolution).
 FNAME_RE = re.compile(
     r"^(?P<n>\d+)(?:_(?P<res>4K|2K|1080|720))?_f(?P<focus>-?\d+)"
     r"_c(?P<contrast>-?\d+)_s(?P<sat>-?\d+)_e(?P<exposure>-?\d+)"
-    r"(?:_r(?P<rep>\d+))?\.(png|jpg|jpeg)$",
+    r"(?:_b(?P<brightness>\d+))?(?:_r(?P<rep>\d+))?\.(png|jpg|jpeg)$",
     re.IGNORECASE)
 
 
 def parse_filename(fname):
     """Ambil setting dari nama file; kosong bila tidak cocok pola.
     Kunci 'res' berisi tag resolusi bila ada ('' bila tidak ada);
-    kunci 'repeat' berisi ulangan bila ada ('' bila tidak ada)."""
+    kunci 'brightness' berisi PWM lampu bila ada ('' bila tidak ada —
+    file v1 tanpa tag _b); kunci 'repeat' berisi ulangan bila ada
+    ('' bila tidak ada)."""
     m = FNAME_RE.match(fname)
     if not m:
         return {"focus": "", "contrast": "", "saturation": "",
-                "exposure": "", "res": "", "repeat": ""}
+                "exposure": "", "brightness": "", "res": "", "repeat": ""}
     return {"focus": m.group("focus"), "contrast": m.group("contrast"),
             "saturation": m.group("sat"), "exposure": m.group("exposure"),
+            "brightness": m.group("brightness") or "",
             "res": (m.group("res") or "").upper(),
             "repeat": m.group("rep") or ""}
 
@@ -945,7 +957,7 @@ def measure_hole(crop, ccx, ccy, gt_mm, mmpp_wplat, mmpp_bottom,
 # SATU FOTO + MAIN
 # ---------------------------------------------------------------------------
 BASE_COLUMNS = ["photo_file", "focus", "contrast", "saturation", "exposure",
-                "repeat", "resolution", "width_px",
+                "brightness", "repeat", "resolution", "width_px",
                 "gray_frame", "hole_id", "gt_mm", "cx", "cy", "d_px_detect",
                 "gray_crop", "r50_px",
                 # Diagnostik SKOR saja (mengandung GT, BUKAN prediktor):
@@ -975,6 +987,7 @@ def empty_row(photo_file, settings, gray_frame, lid, resolution="",
                 "contrast": settings["contrast"],
                 "saturation": settings["saturation"],
                 "exposure": settings["exposure"],
+                "brightness": settings.get("brightness", ""),
                 "repeat": settings.get("repeat", ""),
                 "resolution": resolution, "width_px": width_px,
                 "gray_frame": gray_frame, "hole_id": lid,
@@ -1063,6 +1076,7 @@ def process_photo(path, crops_dir=None):
                     "contrast": settings["contrast"],
                     "saturation": settings["saturation"],
                     "exposure": settings["exposure"],
+                    "brightness": settings.get("brightness", ""),
                     "repeat": settings.get("repeat", ""),
                     "resolution": resolution, "width_px": width_px,
                     "gray_frame": gray_frame, "hole_id": lid, "gt_mm": gt,
