@@ -1,9 +1,10 @@
-"""Tes repeatability best setting di 4L (foto 11/11 dari 10L, dicoba ulang).
+"""Tes repeatability best setting di 4L — exposure FIXED, repeats 5, best only.
 
-Eril: best setting 10L belum tentu sama di 4L (tinggi beda), jadi coba dulu.
-Ambil beberapa (exposure, PWM) terbaik dari 11/11 sweep 2, foto ulang
-masing-masing N kali di 4L dengan focus TETAP (488, dari autofocus),
-lalu ukur semuanya — setting yang paling sering 11/11 = paling repeatable.
+Eril: cuma mau tes exposure fixed, repeats 5, di best setting-nya saja.
+5 combo terbaik dari 28 foto 11/11 sweep 2 (10L). Di 4L, exposure + PWM
+diambil dari combo itu (FIXED, tidak di-sweep), focus DICARI LAGI per
+combo (peak-find 3 level di sekitar focus-center, karena tinggi beda),
+lalu 5 foto diulang di focus yang ketemu itu.
 
 Combo default (dari 28 foto 11/11 sweep 2, diurutkan dari yang paling
 banyak fotonya):
@@ -12,10 +13,8 @@ banyak fotonya):
   (-4, 64)    4 foto 11/11
   (-5, 128)   2 foto 11/11 (foto terbaik 3834 ada di sini)
   (-3, 32)    3 foto 11/11
-Focus TETAP 488 (bukan peak-find — ini tes repeatability, setting harus sama).
 Sat 0, contrast 33, resolusi 4K. mm/px TIDAK dipakai di sini (cuma motret);
 waktu ngukur nanti pakai: python measure_eda.py D:/repeat_4l --mm-px 0.09083
-atau per foto: python ukur_satu_foto.py <foto> --mm-px 0.09083
 
 Pakai:
   python test_repeat_4l.py --dry-run
@@ -41,6 +40,9 @@ DISCARD_FRAMES = 5
 SETTLE_SECONDS = 0.3
 
 FOCUS_4L = 488
+FOCUS_MIN = 0
+FOCUS_MAX = 1000
+FOCUS_WINDOW = 100
 SAT = 0
 CONTRAST = 33
 DEFAULT_COMBOS = [(-2, 16), (-6, 255), (-4, 64), (-5, 128), (-3, 32)]
@@ -129,6 +131,77 @@ def set_camera_resolution(cam, width, height):
     return (w == width and h == height), w, h
 
 
+def sharpness(frame):
+    """Ketajaman frame: variansi Laplacian pada grayscale."""
+    try:
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    except Exception:
+        return 0.0
+    return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+
+def find_focus(cam, center, window, preview_width=1280):
+    """Cari focus paling tajam di sekitar center (3 level: 50 -> 10 -> 2).
+
+    Level 1: center +- window langkah 50. Level 2: +-50 langkah 10.
+    Level 3: +-10 langkah 2. Sharpness diukur di frame yang di-resize
+    ke preview (perbandingan relatif, yang dicari TERTINGGI).
+    Kembalikan (focus, sharp) terbaik, atau (None, None) bila gagal."""
+    cache = {}
+
+    def sharp_at_fast(focus):
+        if focus in cache:
+            return cache[focus]
+        try:
+            cam.set(cv2.CAP_PROP_FOCUS, float(focus))
+        except Exception:
+            pass
+        time.sleep(0.15)
+        for _ in range(2):
+            try:
+                cam.read()
+            except Exception:
+                pass
+        try:
+            ok, fr = cam.read()
+        except Exception:
+            ok, fr = False, None
+        if not ok or fr is None:
+            cache[focus] = 0.0
+            return 0.0
+        fh, fw = fr.shape[:2]
+        scale = min(1.0, preview_width / float(fw))
+        if scale < 1.0:
+            fr = cv2.resize(fr, (int(fw * scale), int(fh * scale)),
+                            interpolation=cv2.INTER_LINEAR)
+        s = sharpness(fr)
+        cache[focus] = s
+        return s
+
+    def sweep(lo, hi, step):
+        best_f, best_s = None, -1.0
+        f = lo
+        while f <= hi:
+            s = sharp_at_fast(f)
+            if s > best_s:
+                best_f, best_s = f, s
+            f += step
+        return best_f, best_s
+
+    lo = max(FOCUS_MIN, center - window)
+    hi = min(FOCUS_MAX, center + window)
+    best_f, best_s = sweep(lo, hi, 50)
+    if best_f is None:
+        return None, None
+    lo = max(FOCUS_MIN, best_f - 50)
+    hi = min(FOCUS_MAX, best_f + 50)
+    best_f, best_s = sweep(lo, hi, 10)
+    lo = max(FOCUS_MIN, best_f - 10)
+    hi = min(FOCUS_MAX, best_f + 10)
+    best_f, best_s = sweep(lo, hi, 2)
+    return best_f, best_s
+
+
 def parse_combos(text):
     out = []
     for part in text.split(";"):
@@ -142,13 +215,15 @@ def parse_combos(text):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Tes repeatability best setting di 4L.")
+        description="Tes repeatability best setting di 4L (exposure fixed).")
     ap.add_argument("--photo-dir", default="D:/repeat_4l",
                     help="folder output foto (default D:/repeat_4l)")
     ap.add_argument("--repeats", type=int, default=5,
                     help="berapa foto per combo (default 5)")
-    ap.add_argument("--focus", type=int, default=FOCUS_4L,
-                    help="focus tetap (default 488, dari autofocus 4L)")
+    ap.add_argument("--focus-center", type=int, default=FOCUS_4L,
+                    help="pusat pencarian focus (default 488, dari autofocus 4L)")
+    ap.add_argument("--focus-window", type=int, default=FOCUS_WINDOW,
+                    help="jendela pencarian focus di sekitar center (default +-100)")
     ap.add_argument("--combos", default=None,
                     help="daftar combo exposure,PWM dipisah ';', misal "
                          "\"-2,16;-6,255\" (default 5 combo terbaik 10L)")
@@ -161,10 +236,12 @@ def main():
 
     combos = parse_combos(args.combos) if args.combos else list(DEFAULT_COMBOS)
     total = len(combos) * args.repeats
-    print("REPEATABILITY 4L — rencana")
+    print("REPEATABILITY 4L — exposure FIXED, best setting only")
     print("  combo (exposure, PWM) : %s" % (combos,))
-    print("  focus tetap           : %d, sat %d, contrast %d, resolusi 4K"
-          % (args.focus, SAT, CONTRAST))
+    print("  focus                 : dicari lagi per combo (peak-find 50->10->2")
+    print("                          di sekitar %d +-%d, karena tinggi beda)"
+          % (args.focus_center, args.focus_window))
+    print("  sat %d, contrast %d, resolusi 4K" % (SAT, CONTRAST))
     print("  ulangan per combo     : %d" % args.repeats)
     print("  total foto            : %d" % total)
     print("  output                : %s" % args.photo_dir)
@@ -212,12 +289,24 @@ def main():
         for (exposure, pwm) in combos:
             if arduino is not None:
                 arduino.set_pwm(pwm)
-            # Set parameter kamera sekali per combo.
             try:
                 cam.set(cv2.CAP_PROP_EXPOSURE, float(exposure))
-                cam.set(cv2.CAP_PROP_FOCUS, float(args.focus))
                 cam.set(cv2.CAP_PROP_CONTRAST, float(CONTRAST))
                 cam.set(cv2.CAP_PROP_SATURATION, float(SAT))
+            except Exception:
+                pass
+            time.sleep(SETTLE_SECONDS)
+            # Focus dicari lagi (tinggi beda dari 10L).
+            best_f, best_s = find_focus(cam, args.focus_center,
+                                        args.focus_window)
+            if best_f is None:
+                print("  e%d b%d: FOCUS GAGAL dicari — lewati combo ini"
+                      % (exposure, pwm), flush=True)
+                continue
+            print("  e%d b%d: focus ketemu %d (sharp %.0f)"
+                  % (exposure, pwm, best_f, best_s), flush=True)
+            try:
+                cam.set(cv2.CAP_PROP_FOCUS, float(best_f))
             except Exception:
                 pass
             time.sleep(SETTLE_SECONDS)
@@ -239,7 +328,7 @@ def main():
                 except Exception:
                     mean = -1.0
                 nama = ("rep4l_e%d_b%d_f%d_r%d.png"
-                        % (exposure, pwm, args.focus, rep))
+                        % (exposure, pwm, best_f, rep))
                 path = os.path.join(args.photo_dir, nama)
                 cv2.imwrite(path, fr)
                 n_ok += 1
