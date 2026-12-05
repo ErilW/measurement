@@ -86,6 +86,11 @@ import sys
 import time
 from datetime import datetime
 
+try:
+    from alarm_notify import send_alarm
+except ImportError:  # alarm_notify.py tidak ada: script tetap jalan, tanpa alarm
+    send_alarm = None
+
 import cv2
 import numpy as np
 
@@ -1426,7 +1431,14 @@ def main():
                     help="timeout EDSR per foto, detik (default: 1800)")
     ap.add_argument("--skip-edsr", action="store_true",
                     help="ukur RAW + Bicubic saja (tes tanpa torch/EDSR)")
+    ap.add_argument("--alarm", action="store_true",
+                    help="bunyi alarm Windows (toast + bunyi looping) saat "
+                         "script selesai atau dibatalkan; matikan lewat "
+                         "tombol di notifikasi")
     args = ap.parse_args()
+    def _alarm(title, msg):
+        if args.alarm and send_alarm is not None:
+            send_alarm(title, msg)
 
     # Validasi --resolutions (tag tidak dikenal -> berhenti dengan pesan
     # jelas, bukan traceback di tengah jalan).
@@ -1447,11 +1459,13 @@ def main():
             print("Jalankan dengan folder foto sebagai argumen, contoh:",
                   file=sys.stderr)
             print("  python run_edsr_subset.py D:/captures", file=sys.stderr)
+            _alarm("EDSR subset dibatalkan", "Tidak ada folder foto.")
             return 2
         print(f"Mode ALL-IN: folder foto default dipakai: {args.photo_dir}",
               flush=True)
     if not os.path.isdir(args.photo_dir):
         print(f"ERROR: folder tidak ada: {args.photo_dir}", file=sys.stderr)
+        _alarm("EDSR subset dibatalkan", "Folder foto tidak ada.")
         return 2
 
     # Auto-discovery sweep log bila --sweep-log tidak diberikan.
@@ -1529,6 +1543,7 @@ def main():
         log_lines.append("TIDAK ADA foto dipilih — berhenti.")
         with open(log_path, "a", encoding="utf-8") as fh:
             fh.write("\n".join(log_lines) + "\n")
+        _alarm("EDSR subset dibatalkan", "Tidak ada foto dipilih.")
         return 1
 
     # CSV lama (sebelum kolom resolution / brightness) tidak boleh
@@ -1582,6 +1597,7 @@ def main():
                      f"-> {csv_path} ===")
     print(f"SELESAI: OK {n_ok} foto, GAGAL {n_fail} foto -> {csv_path}",
           flush=True)
+    _alarm("EDSR subset selesai", f"OK: {n_ok} foto | gagal: {n_fail} foto")
     with open(log_path, "a", encoding="utf-8") as fh:
         fh.write("\n".join(log_lines) + "\n")
     return 0 if n_fail == 0 else 2
