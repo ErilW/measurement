@@ -11,9 +11,24 @@ lalu bandingkan mm/px-nya dengan calib.py.
   python calib_per_res.py --no-tkinter   (tanpa popup, keyboard saja)
 
 Jendela preview live menampilkan resolusi aktif, PWM Arduino, focus,
-exposure, contrast, saturation, mode CALIB, dan jumlah foto yang sudah
-ditangkap. Foto disimpan sebagai calib_<RESTAG>_<n>.png, misal
-calib_4K_001.png dan calib_720_001.png.
+exposure, contrast, saturation, mode CALIB, jumlah foto yang sudah
+ditangkap, dan KETAJAMAN live (sharp = variansi Laplacian pada preview;
+makin besar makin tajam). Foto disimpan sebagai calib_<RESTAG>_<n>.png,
+misal calib_4K_001.png dan calib_720_001.png.
+
+KONSEP KALIBRASI (penting):
+  - KETAJAMAN: foto papan catur harus TAJAM supaya sudut terdeteksi
+    presisi dan mm/px akurat. Tekan A untuk autofocus (sweep focus cari
+    yang paling tajam, ~15 detik), lalu capture. Atau geser slider focus
+    sampai angka sharp di preview paling besar.
+  - BIDANG: taruh kertas catur DI ATAS plat (bidang sama dengan permukaan
+    plat), BUKAN di meja di samping plat. Selisih tinggi 2 mm (tebal
+    plat) = error skala 0,7% di 4L (~0,10 mm pada lubang 14 mm).
+  - CAHAYA: untuk uji apakah mm/px berubah sama cahaya, foto papan
+    catur yang sama di beberapa level PWM (focus + tinggi SAMA), lalu
+    jalankan calib.py di foldernya — calib.py melaporkan mm/px +
+    sharpness + gray-mean per foto, jadi kelihatan kalau mm/px ikut
+    berubah sama cahaya.
 
 Popup setting tkinter (window terpisah "Setting — Calib per-res") berisi
 slider Focus / Exposure / Contrast / Saturation / PWM Arduino, pilihan
@@ -26,6 +41,7 @@ saja); bila tkinter tidak tersedia, program lanjut tanpa popup.
 
 TOMBOL:
   SPACE      = tangkap foto (simpan PNG)
+  A          = autofocus (sweep focus cari yang paling tajam, ~15 detik)
   R          = ganti resolusi (toggle antar level di --resolutions)
   C / klik tombol CALIB = toggle mode CALIB on/off (default ON)
   Up / +     = naikkan PWM Arduino 16 (clamp 0-255)
@@ -98,7 +114,7 @@ ARDUINO_BAUD = 9600
 ARDUINO_SETTLE_SECONDS = 0.5
 
 CONFIG_FILE = "camera_config.json"
-PREVIEW_MAX_WIDTH = 1280
+PREVIEW_WIDTH_DEFAULT = 1280  # lebar preview default; bisa diubah --preview-width
 
 
 def default_output_dir():
@@ -267,6 +283,24 @@ def set_camera_resolution(cam, width, height):
     return (w == width and h == height), w, h
 
 
+def sharpness(frame):
+    """Ketajaman frame: variansi Laplacian pada grayscale (makin besar
+    makin tajam). Dipakai untuk tampilan live dan autofocus.
+
+    Nilai ini tergantung ukuran frame: preview 1280 lebar memberi angka
+    jauh lebih besar daripada full 4K untuk foto yang sama (mis. foto
+    kalibrasi 10L yang bagus: ~60 di 4K, ~600 di preview 1280). Jadi yang
+    penting adalah PERBANDINGAN pada ukuran preview yang sama (focus mana
+    yang paling tajam), bukan angka absolutnya. Blur berat bikin nilai
+    jatuh puluhan kali lipat, jadi puncak focus tajam terlihat jelas.
+    """
+    try:
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    except Exception:
+        return 0.0
+    return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+
 def apply_camera_settings(cam, focus, exposure, contrast, saturation):
     """Set focus/exposure/contrast/saturation, buang frame, baca balik.
     Kembalikan dict readback (None bila gagal dibaca)."""
@@ -334,10 +368,10 @@ class Overlay:
         """disp: frame tampil (BGR). state: dict berisi nilai-nilai aktif.
         Kembalikan disp yang sudah digambar."""
         h, w = disp.shape[:2]
-        # Panel atas (semi-transparan gelap).
-        panel = disp.copy()
-        cv2.rectangle(panel, (0, 0), (w, 96), (0, 0, 0), -1)
-        cv2.addWeighted(panel, 0.55, disp, 0.45, 0, disp)
+        # Panel atas: rectangle solid (tanpa blend). Dulu pakai
+        # cv2.addWeighted (blend full-frame tiap frame) — mahal dan tidak
+        # perlu, karena panel ini menutupi area yang sama setiap frame.
+        cv2.rectangle(disp, (0, 0), (w, 96), (0, 0, 0), -1)
         y = 24
         cv2.putText(disp, "CALIB PER RES  |  %s %dx%d" % (
             state["res_tag"], state["res_w"], state["res_h"]),
@@ -353,6 +387,22 @@ class Overlay:
         cv2.putText(disp, "%s  |  foto: %d (res ini: %d)" % (
             mode_txt, state["total"], state["per_res"]),
             (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, mode_col, 2)
+        # Ketajaman live (variansi Laplacian pada frame preview). Makin
+        # besar makin tajam; yang penting perbandingan antar focus pada
+        # preview yang sama. Tampilkan juga label TAJAM/BURAM kasar.
+        sharp = state.get("sharp", 0.0)
+        sharp_txt = "sharp %.0f" % sharp
+        if sharp >= 300:
+            sharp_txt += " (TAJAM)"
+            sharp_col = (0, 255, 0)
+        elif sharp >= 100:
+            sharp_txt += " (lumayan)"
+            sharp_col = (0, 255, 255)
+        else:
+            sharp_txt += " (BURAM)"
+            sharp_col = (0, 0, 255)
+        cv2.putText(disp, sharp_txt, (w - 260, 76),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, sharp_col, 2)
         # Tombol CALIB (kanan atas).
         bx, by, bw, bh = w - 210, 10, 200, 40
         self.calib_rect = (bx, by, bw, bh)
@@ -370,7 +420,7 @@ class Overlay:
                         (0, 0, 255), 2)
         # Bantuan tombol di bawah.
         cv2.putText(disp,
-                    "SPACE=capture  R=resolusi  C=CALIB  +/-=PWM  P=print  Q=keluar",
+                    "SPACE=capture  A=autofocus  R=resolusi  C=CALIB  +/-=PWM  P=print  Q=keluar",
                     (10, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
                     (255, 255, 255), 1)
         return disp
@@ -391,7 +441,8 @@ class SettingsPopup:
     dan langsung berlaku (live apply). Slider kamera/Arduino di-debounce
     150 ms supaya tidak membanjiri kamera saat digeser. Keyboard dan
     popup disinkronkan dua arah: loop utama memanggil sync_from_state()
-    setiap iterasi.
+    HANYA bila state berubah (dirty flag), bukan setiap iterasi — update
+    widget tkinter 30x per detik itu yang bikin lelet.
 
     Menutup popup (tombol X) = keluar dengan rapi, sama seperti Q.
     """
@@ -695,6 +746,10 @@ def build_parser():
     ap.add_argument("--dry-run", action="store_true",
                     help="hanya validasi argumen + print setting, "
                          "tanpa buka kamera/Arduino")
+    ap.add_argument("--preview-width", type=int, default=PREVIEW_WIDTH_DEFAULT,
+                    help="lebar preview di layar (default 1280; kecilkan ke "
+                         "960 atau 640 kalau masih lelet — preview hanya "
+                         "untuk dilihat, bukan untuk diukur)")
     ap.add_argument("--no-tkinter", action="store_true",
                     help="jalan tanpa popup setting tkinter "
                          "(keyboard saja, seperti sebelumnya)")
@@ -721,6 +776,7 @@ def print_settings(state):
     print("  exposure       : %s" % state["exposure"], flush=True)
     print("  contrast       : %s" % state["contrast"], flush=True)
     print("  saturation     : %s" % state["saturation"], flush=True)
+    print("  preview width  : %d" % state["preview_width"], flush=True)
     print("  foto ditangkap : %d (res ini: %d)" % (
         state["total"], state["per_res"]), flush=True)
     print("=" * 60, flush=True)
@@ -738,6 +794,10 @@ def main(argv=None):
     if not 0 <= args.pwm <= 255:
         print("ERROR: --pwm harus 0-255, dapat %r" % args.pwm,
               file=sys.stderr)
+        return 2
+    if not 320 <= args.preview_width <= 3840:
+        print("ERROR: --preview-width harus 320-3840, dapat %r"
+              % args.preview_width, file=sys.stderr)
         return 2
     output_dir = args.output_dir or default_output_dir()
     try:
@@ -786,6 +846,10 @@ def main(argv=None):
         "total": 0,
         "per_res": 0,
         "black_frame": False,
+        "preview_width": int(args.preview_width),
+        # dirty: True bila state diubah dari luar popup (keyboard/mouse),
+        # supaya loop hanya memanggil popup.sync_from_state() kalau perlu.
+        "dirty": False,
         "last_frame": None,  # frame terakhir (dipakai capture popup)
     }
     print_settings(state)
@@ -877,6 +941,7 @@ def main(argv=None):
         state["res_idx"] = new_idx
         state["res_w"], state["res_h"], state["res_tag"] = nw, nh, ntag
         state["per_res"] = 0
+        state["dirty"] = True  # popup perlu sync (res + hitungan berubah)
         apply_camera_settings(cam, state["focus"], state["exposure"],
                               state["contrast"], state["saturation"])
         print("Resolusi -> %s (%dx%d)" % (ntag, nw, nh), flush=True)
@@ -898,6 +963,7 @@ def main(argv=None):
             if cv2.imwrite(path, shot):
                 state["total"] += 1
                 state["per_res"] += 1
+                state["dirty"] = True  # popup perlu sync (hitungan berubah)
                 print("Tersimpan: %s (%dx%d, %s)" % (
                     path, shot.shape[1], shot.shape[0], prefix), flush=True)
                 return True
@@ -907,14 +973,73 @@ def main(argv=None):
             print("GAGAL capture: %s" % exc, flush=True)
             return False
 
+    def autofocus():
+        """Cari focus paling tajam (sweep kasar + halus), lalu set focus.
+
+        Dipakai saat kalibrasi: kertas catur harus difoto pada focus
+        paling tajam supaya sudut terdeteksi presisi dan mm/px akurat.
+        Sweep kasar focus 0..1000 langkah 50, lalu halus +-50 langkah 10
+        di sekitar yang terbaik. Setiap langkah: set focus, baca frame,
+        hitung sharpness pada ukuran preview (perbandingan relatif, yang
+        dicari nilainya TERTINGGI). Kembalikan (focus, sharp) terbaik.
+        Lama total ~15 detik. Selama sweep preview membeku; progres
+        dicetak ke console.
+        """
+        print("Autofocus: sweep focus cari yang paling tajam ...",
+              flush=True)
+        pw = state["preview_width"]
+
+        def sharp_at(focus):
+            apply_camera_settings(cam, focus, state["exposure"],
+                                  state["contrast"], state["saturation"])
+            try:
+                ok, fr = cam.read()
+            except Exception:
+                ok, fr = False, None
+            if not ok or fr is None:
+                return 0.0
+            fh, fw = fr.shape[:2]
+            scale = min(1.0, pw / float(fw))
+            if scale < 1.0:
+                fr = cv2.resize(fr, (int(fw * scale), int(fh * scale)),
+                                interpolation=cv2.INTER_LINEAR)
+            return sharpness(fr)
+
+        best_f, best_s = None, -1.0
+        for f in range(FOCUS_MIN, FOCUS_MAX + 1, 50):
+            s = sharp_at(f)
+            print("  focus %4d -> sharp %.0f" % (f, s), flush=True)
+            if s > best_s:
+                best_f, best_s = f, s
+        if best_f is None:
+            print("Autofocus GAGAL: tidak ada frame.", flush=True)
+            return None, None
+        lo = max(FOCUS_MIN, best_f - 50)
+        hi = min(FOCUS_MAX, best_f + 50)
+        for f in range(lo, hi + 1, 10):
+            if f == best_f:
+                continue
+            s = sharp_at(f)
+            print("  focus %4d -> sharp %.0f" % (f, s), flush=True)
+            if s > best_s:
+                best_f, best_s = f, s
+        state["focus"] = int(best_f)
+        state["dirty"] = True  # popup perlu sync (slider focus)
+        apply_camera_now()
+        print("Autofocus SELESAI: focus=%d sharp=%.0f" % (best_f, best_s),
+              flush=True)
+        return best_f, best_s
+
     # --- Jendela preview + tombol CALIB ---
-    window = "Calib per-res — SPACE=capture, R=resolusi, C=CALIB, Q=keluar"
+    window = ("Calib per-res — SPACE=capture, A=autofocus, R=resolusi, "
+              "C=CALIB, Q=keluar")
     cv2.namedWindow(window, cv2.WINDOW_NORMAL)
     overlay = Overlay()
 
     def on_mouse(event, x, y, _flags, _param):
         if event == cv2.EVENT_LBUTTONDOWN and overlay.inside_calib_button(x, y):
             state["calib_on"] = not state["calib_on"]
+            state["dirty"] = True  # popup perlu sync (toggle CALIB)
             print("Mode CALIB: %s" % ("ON" if state["calib_on"] else "OFF"),
                   flush=True)
 
@@ -934,8 +1059,12 @@ def main(argv=None):
         print("Tanpa popup setting (--no-tkinter).", flush=True)
 
     print()
-    print("Preview jalan. SPACE=capture, R=ganti resolusi, C/klik=CALIB, "
-          "+/-=PWM, P=print, Q=keluar.", flush=True)
+    print("Preview jalan. SPACE=capture, A=autofocus (cari focus paling "
+          "tajam), R=ganti resolusi, C/klik=CALIB, +/-=PWM, P=print, "
+          "Q=keluar.", flush=True)
+    print("CATATAN KALIBRASI: taruh kertas catur DI ATAS plat (bidang sama "
+          "dengan permukaan plat), bukan di meja. Lalu tekan A untuk "
+          "autofocus sebelum capture.", flush=True)
 
     try:
         while True:
@@ -953,19 +1082,29 @@ def main(argv=None):
                     break
                 continue
             state["last_frame"] = frame
-            try:
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                state["black_frame"] = float(gray.mean()) < BLACK_GRAY_MEAN
-            except Exception:
-                state["black_frame"] = False
             # Perkecil untuk layar (frame asli tetap dipakai saat capture).
+            # INTER_LINEAR, bukan INTER_AREA: preview hanya untuk dilihat,
+            # kualitas interpolasi tidak penting, dan INTER_AREA di 4K
+            # tiap frame adalah bottleneck terbesar. Cek frame hitam
+            # dilakukan pada frame preview yang SUDAH diperkecil (bukan
+            # cvtColor full 4K): mean BGR cukup untuk ambang < 10.
             fh, fw = frame.shape[:2]
-            scale = min(1.0, PREVIEW_MAX_WIDTH / float(fw))
+            scale = min(1.0, state["preview_width"] / float(fw))
             if scale < 1.0:
                 disp = cv2.resize(frame, (int(fw * scale), int(fh * scale)),
-                                  interpolation=cv2.INTER_AREA)
+                                  interpolation=cv2.INTER_LINEAR)
             else:
                 disp = frame.copy()
+            try:
+                state["black_frame"] = float(disp.mean()) < BLACK_GRAY_MEAN
+            except Exception:
+                state["black_frame"] = False
+            # Ketajaman live pada frame preview (murah: Laplacian pada
+            # preview yang sudah diperkecil). Dipakai overlay + autofocus.
+            try:
+                state["sharp"] = sharpness(disp)
+            except Exception:
+                state["sharp"] = 0.0
             disp = overlay.draw(disp, state)
             cv2.imshow(window, disp)
             key = cv2.waitKey(30) & 0xFF
@@ -975,6 +1114,7 @@ def main(argv=None):
                 break
             if key in (ord("c"), ord("C")):  # toggle CALIB
                 state["calib_on"] = not state["calib_on"]
+                state["dirty"] = True  # popup perlu sync
                 print("Mode CALIB: %s" % ("ON" if state["calib_on"] else "OFF"),
                       flush=True)
             elif key in (ord("r"), ord("R")):  # ganti resolusi
@@ -983,17 +1123,26 @@ def main(argv=None):
                 switch_resolution_by_tag(next_tag)
             elif key == 32:  # SPACE = capture (sama dengan tombol popup)
                 capture_now()
+            elif key in (ord("a"), ord("A")):  # autofocus
+                autofocus()
             elif key in (82, ord("+"), ord("=")):  # Up / +
                 state["pwm"] = min(255, state["pwm"] + PWM_STEP)
+                state["dirty"] = True  # popup perlu sync (slider PWM)
                 _send_pwm(lamp, state)
             elif key in (84, ord("-"), ord("_")):  # Down / -
                 state["pwm"] = max(0, state["pwm"] - PWM_STEP)
+                state["dirty"] = True  # popup perlu sync (slider PWM)
                 _send_pwm(lamp, state)
             elif key in (ord("p"), ord("P")):  # print setting
                 print_settings(state)
-            # Popup tkinter: proses event + sinkronkan nilai keyboard.
+            # Popup tkinter: proses event setiap iterasi (murah bila idle),
+            # tapi sinkronkan widget HANYA bila state berubah (dirty flag).
+            # Dulu sync_from_state() dipanggil tiap iterasi — update widget
+            # tkinter 30x/detik itu yang bikin lelet.
             if popup is not None:
-                popup.sync_from_state()
+                if state.get("dirty"):
+                    popup.sync_from_state()
+                    state["dirty"] = False
                 if not popup.update():
                     print("Popup setting ditutup — keluar.", flush=True)
                     break
