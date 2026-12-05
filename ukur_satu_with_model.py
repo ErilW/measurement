@@ -1,0 +1,1072 @@
+#!/usr/bin/env python3
+"""Ukur SATU foto plat dengan SATU atau SEMUA model SR.
+
+Tujuan (perintah Eril, 5 Des 2026): foto RAW yang lolos 9/11 di setting
+terbaik (e-7/f442/sat0/c33, 4K, 10L) dicoba dengan SR — apakah SR
+menaikkan 9/11 jadi 11/11, mempertahankannya, atau malah merusaknya?
+Dua lubang yang gagal stabil di RAW adalah L03 (+0,059 lawan toleransi
++-0,05) dan L09 (-0,16 lawan toleransi +-0,10).
+
+Model (semua SR x4): RAW (tanpa SR), Bicubic (cv2), EDSR, HAT,
+Real-ESRGAN. SR di-upscale per CROP lubang (bukan foto utuh) lalu
+diukur dengan pipeline MIC_PY yang SAMA dengan ukur_satu_foto.py.
+Kalibrasi mm/px dari lebar foto (w_plat 10L): 4K 0,11592; 2K 0,17388;
+1080 0,23184; 720 0,34776. Untuk gambar x4, kernel ukur di-scale
+dengan faktor 4 (blur/close 21, min-area 480) dan mm/px dibagi 4.
+
+Jalur SR (urutan coba per model):
+  1. UI skripsi core/sr_engine (runner.run_engine_batch) — kode app
+     sendiri. Butuh internet saat pertama kali (repo + bobot diunduh
+     ke sr_work). EDSR UI kemungkinan gagal (server SNU mati sejak
+     27 Nov 2026) lalu jatuh ke fallback.
+  2. Fallback skripsi-clean src/models.py (EDSR baseline, HAT-S,
+     Real-ESRGAN; bobot lokal di data/models, weights_only=True).
+  3. Bila keduanya gagal: model di-SKIP dengan pesan jelas, model
+     lain tetap jalan. TIDAK PERNAH crash satu run gara-gara satu model.
+
+CATATAN: aturan .pth (dilarang load di VM, 27 Nov 2026) TIDAK berlaku
+di sini — script ini jalan di LAPTOP Eril, dan bobot .pth yang dimuat
+adalah bobot resmi terverifikasi SHA milik Eril sendiri. Di VM script
+ini hanya diuji jalur RAW + Bicubic (tanpa .pth).
+
+ATURAN MENGIKAT:
+  - GT penilaian HANYA GT baru VMS (SmartScope PT XYZ). GT penggaris
+    lama TIDAK dipakai. GT hanya untuk PENILAIAN (bias/lolos) setelah
+    pengukuran — TIDAK PERNAH untuk koreksi hasil, seleksi foto/model,
+    atau penghentian. TIDAK ADA scale2, scale3, atau koreksi yang
+    difit ke GT dengan nama apa pun.
+  - Identitas lubang HANYA dari pattern-match geometri (posisi),
+    TANPA cross-check urutan diameter lawan GT (cross-check itu dulu
+    ada di ukur_satu_foto.py dan menolak foto — dihapus di sini,
+    mengikuti perbaikan paket EDA 5 Des 2026).
+  - Toleransi: GT < 5 mm -> +-0,05; 5-10 mm -> +-0,1; GT > 10 mm -> +-0,2.
+
+CARA JALAN (di laptop Eril, folder repo D:\\skripsi):
+  python ukur_satu_with_model.py --input D:\\captures\\1002_4K_f462_c255_s255_e-7_r1.png
+      -> semua model (RAW, Bicubic, EDSR, HAT, Real-ESRGAN)
+  python ukur_satu_with_model.py --input foto.png --model edsr
+      -> hanya EDSR (pilihan: raw, bicubic, edsr, hat, realesrgan, all)
+  python ukur_satu_with_model.py --input foto.png --output hasil.csv
+      -> hasil ditambah (append) ke hasil.csv; tanpa --output, CSV
+         dibuat di samping foto (<nama-foto>_hasil.csv).
+  Loop 113 foto 9/11 (daftar di foto_9per11.txt):
+      for /f %f in (foto_9per11.txt) do python ukur_satu_with_model.py --input D:\\captures\\%f --output hasil_9per11.csv
+
+Butuh: python3, opencv-python (cv2), numpy. SR butuh torch (+ bobot).
+Tanpa torch/bobot, RAW + Bicubic tetap jalan dan SR di-skip jelas.
+"""
+import argparse
+import csv
+import itertools
+import math
+import os
+import sys
+import tempfile
+import time
+
+import cv2
+import numpy as np
+
+# ---------------------------------------------------------------------------
+# KONFIG
+# ---------------------------------------------------------------------------
+LIDS = [f"L{i:02d}" for i in range(1, 12)]
+GT_VMS = {"L01": 14.159, "L02": 15.165, "L03": 3.183, "L04": 6.194,
+          "L05": 13.143, "L06": 7.167, "L07": 10.185, "L08": 10.650,
+          "L09": 5.163, "L10": 8.157, "L11": 12.089}
+REF_CENTERS = {"L01": (2117, 602), "L02": (1461, 617), "L03": (1736, 710),
+               "L04": (1967, 755), "L05": (1704, 902), "L06": (2175, 958),
+               "L07": (1473, 991), "L08": (1907, 1043), "L09": (1688, 1300),
+               "L10": (1439, 1324), "L11": (2137, 1339)}
+MMPP_W_PLAT_4K = 0.11591877043247223  # kalib dengan plat, 10L, 4K
+CROP_FACTOR = 3.1
+SR_SCALE = 4
+MODELS_ALL = ["raw", "bicubic", "edsr", "hat", "realesrgan"]
+# Nama file bobot UI engine di dalam sr_work (dipakai --offline).
+UI_WEIGHT_FILES = {"edsr": "edsr_x4-4f62e9ef.pt",
+                   "hat": "HAT_SRx4_ImageNet-pretrain.pth",
+                   "realesrgan": "RealESRGAN_x4plus.pth"}
+# Tier skripsi-clean untuk fallback.
+CLEAN_TIERS = {"edsr": ("EDSR", "baseline"),
+               "hat": ("HAT", "S"),
+               "realesrgan": ("Real-ESRGAN", "")}
+CSV_COLUMNS = ["photo_file", "model", "scale", "hole_id", "d_mm", "gt_mm",
+               "err_mm", "pass", "bias", "mae", "sd", "maxae", "lolos",
+               "lolos_raw", "delta_lolos", "status", "seconds", "catatan"]
+
+
+# ---------------------------------------------------------------------------
+# Fungsi ukur — disalin persis dari ukur_satu_foto.py (tes terang 10L,
+# 4 Des 2026) supaya hasil RAW/Bicubic identik. Satu-satunya yang
+# sengaja TIDAK disalin: cross-check urutan diameter lawan GT (lihat
+# header: identitas lubang hanya pattern-match geometri).
+# ---------------------------------------------------------------------------
+def tol(gt):
+    return 0.05 if gt < 5 else (0.1 if gt <= 10 else 0.2)
+
+
+def snap90(deg):
+    return int(round(deg / 90.0) * 90) % 360
+
+
+def odd_kernel(base_k, scale):
+    """Kernel (ganjil) yang di-scale. base_k=5, scale=4 -> 21."""
+    k = int(round(float(base_k) * float(scale)))
+    if k % 2 == 0:
+        k += 1
+    return max(k, 1)
+
+
+def scaled_area(base_area, scale):
+    """Ambang luas yang di-scale (kuadrat). base 30, scale=4 -> 480."""
+    return float(base_area) * float(scale) * float(scale)
+
+
+def mic_kernel_params(scale):
+    """Parameter MIC untuk satu skala gambar. scale=1.0 -> (5, 5, 30)."""
+    s = float(scale)
+    return {"blur_k": odd_kernel(5, s), "close_k": odd_kernel(5, s),
+            "min_area": scaled_area(30, s)}
+
+
+def maximum_inscribed_circle(mask):
+    """MIC dari mask biner. Kembalikan (cx, cy, radius_px) atau None."""
+    if mask is None or mask.size == 0 or not np.any(mask):
+        return None
+    binary = (mask > 0).astype(np.uint8)
+    dist = cv2.distanceTransform(binary, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    _, max_val, _, max_loc = cv2.minMaxLoc(dist)
+    if max_val <= 0:
+        return None
+    cx, cy = float(max_loc[0]), float(max_loc[1])
+    radius = float(max_val)
+
+    # Perhalusan parabola puncak di kedua sumbu.
+    h, w = dist.shape
+    ix, iy = int(max_loc[0]), int(max_loc[1])
+
+    def _peak_offset(fm, f0, fp):
+        denom = fm - 2.0 * f0 + fp
+        if denom >= 0:
+            return 0.0, f0
+        offset = 0.5 * (fm - fp) / denom
+        offset = float(np.clip(offset, -1.0, 1.0))
+        peak = f0 - 0.25 * (fm - fp) * offset
+        return offset, float(peak)
+
+    dx = dy = 0.0
+    peak_x = peak_y = radius
+    if 0 < ix < w - 1:
+        dx, peak_x = _peak_offset(float(dist[iy, ix - 1]), radius,
+                                  float(dist[iy, ix + 1]))
+    if 0 < iy < h - 1:
+        dy, peak_y = _peak_offset(float(dist[iy - 1, ix]), radius,
+                                  float(dist[iy + 1, ix]))
+    radius = 0.5 * (peak_x + peak_y)
+    return cx + dx, cy + dy, radius
+
+
+def segment_hole_mask(gray_roi, scale=1.0):
+    """Segmentasi siluet lubang di dalam satu ROI (crop). Otsu -> closing ->
+    komponen terdekat pusat ROI = lubang target. Kembalikan mask uint8."""
+    kp = mic_kernel_params(scale)
+    blur = cv2.GaussianBlur(gray_roi, (kp["blur_k"], kp["blur_k"]), 0)
+    _, binary = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    h, w = binary.shape
+    if binary[h // 2, w // 2] == 0:
+        binary = cv2.bitwise_not(binary)
+    binary = cv2.morphologyEx(
+        binary, cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                  (kp["close_k"], kp["close_k"])),
+    )
+    n, labels, stats, centroids = cv2.connectedComponentsWithStats(
+        (binary > 0).astype(np.uint8), connectivity=8
+    )
+    if n <= 1:
+        return None
+    centre = np.array([w / 2.0, h / 2.0])
+    best_label, best_dist = None, None
+    for label in range(1, n):
+        if stats[label, cv2.CC_STAT_AREA] < kp["min_area"]:
+            continue
+        d = float(np.hypot(*(centroids[label] - centre)))
+        if best_dist is None or d < best_dist:
+            best_label, best_dist = label, d
+    if best_label is None:
+        return None
+    return np.where(labels == best_label, 255, 0).astype(np.uint8)
+
+
+def measure_hole_mic(image, roi=None, scale=1.0):
+    """Ukur diameter MIC satu lubang. Kembalikan dict diameter_px, dll."""
+    if roi is not None:
+        rx, ry, rw, rh = (int(v) for v in roi)
+        if rw <= 0 or rh <= 0:
+            return {"error": "Invalid ROI dimensions."}
+        crop = image[ry:ry + rh, rx:rx + rw]
+    else:
+        rx, ry = 0, 0
+        crop = image
+    if crop.size == 0:
+        return {"error": "Empty ROI."}
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    mask = segment_hole_mask(gray, scale=scale)
+    if mask is None:
+        return {"error": "Hole silhouette not found in ROI."}
+    result = maximum_inscribed_circle(mask)
+    if result is None:
+        return {"error": "MIC computation failed (empty silhouette)."}
+    cx, cy, radius = result
+    return {"center_x": float(rx + cx), "center_y": float(ry + cy),
+            "radius_px": float(radius), "diameter_px": float(2.0 * radius)}
+
+
+def _plate_from_binary(dark_binary, total_area, relaxed=False):
+    """Pilih kontur plat dari citra biner objek gelap (RETR_CCOMP, top-level)."""
+    contours, hierarchy = cv2.findContours(
+        dark_binary, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours or hierarchy is None:
+        return None
+    parents = hierarchy[0][:, 3]
+    lo_area = 0.01 * total_area if relaxed else 0.02 * total_area
+    hi_area = 0.97 * total_area if relaxed else 0.75 * total_area
+    lo_aspect, hi_aspect = (0.35, 2.80) if relaxed else (0.60, 1.60)
+    candidates = []
+    for contour, parent in zip(contours, parents):
+        if parent != -1:
+            continue
+        area = cv2.contourArea(contour)
+        if area < lo_area or area > hi_area:
+            continue
+        x, y, bw, bh = cv2.boundingRect(contour)
+        if bh <= 0:
+            continue
+        aspect = float(bw) / float(bh)
+        if lo_aspect <= aspect <= hi_aspect:
+            candidates.append((abs(aspect - 1.0), area, contour, (x, y, bw, bh)))
+    if not candidates:
+        return None
+    if relaxed:
+        candidates.sort(key=lambda item: -item[1])
+    else:
+        candidates.sort(key=lambda item: item[0])
+    return candidates[0][2], candidates[0][3]
+
+
+def find_plate_roi(gray):
+    """Mask interior plat (erosi), kontur luar, bounding box. Pass 1 threshold
+    tetap 90; bila gagal, pass 2 Otsu + batas bentuk longgar."""
+    h, w = gray.shape[:2]
+    total_area = float(h * w)
+    blur = cv2.GaussianBlur(gray, (9, 9), 0)
+    found = None
+    _, dark_binary = cv2.threshold(blur, 90, 255, cv2.THRESH_BINARY_INV)
+    found = _plate_from_binary(dark_binary, total_area, relaxed=False)
+    if found is None:
+        _, otsu_binary = cv2.threshold(
+            blur, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        found = _plate_from_binary(otsu_binary, total_area, relaxed=True)
+    if found is None:
+        return None, None, None
+    plate_contour, bbox = found
+    mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.drawContours(mask, [plate_contour], -1, 255, -1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    inner_mask = cv2.erode(mask, kernel, iterations=2)
+    return inner_mask, plate_contour, bbox
+
+
+def detect_holes_full_frame(image, min_area=30.0, max_area=2000000.0):
+    """Deteksi blob lubang terang di seluruh frame (tanpa mask plat).
+    Fallback bila siluet plat tidak bisa diisolasi."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    otsu_val, _ = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    contour_pool = []
+    for threshold in (int(otsu_val), 128, 150, 180):
+        _, binary = cv2.threshold(blur, threshold, 255, cv2.THRESH_BINARY)
+        contours, _ = cv2.findContours(
+            binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for contour in contours:
+            area = cv2.contourArea(contour)
+            if not (min_area <= area <= max_area):
+                continue
+            perimeter = cv2.arcLength(contour, True)
+            if perimeter <= 0:
+                continue
+            circularity = 4.0 * np.pi * area / (perimeter * perimeter)
+            if circularity < 0.55:
+                continue
+            contour_pool.append(contour)
+    unique = []
+    for contour in contour_pool:
+        (cx, cy), radius = cv2.minEnclosingCircle(contour)
+        if not any(np.hypot(cx - item[0], cy - item[1]) < 8.0 for item in unique):
+            unique.append((cx, cy, radius, contour))
+    holes = []
+    for cx, cy, radius, contour in unique:
+        holes.append({"center": [float(cx), float(cy)],
+                      "size": float(radius * 2.0), "radius": float(radius),
+                      "area": float(cv2.contourArea(contour)), "contour": contour})
+    holes.sort(key=lambda item: (round(item["center"][1] / 60.0), item["center"][0]))
+    return holes
+
+
+def detect_plate_and_holes(image, min_area=30.0, max_area=2000000.0):
+    """Pipeline siluet plat + kontur multi-threshold (Register Plate)."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    plate_mask, plate_contour, bbox = find_plate_roi(gray)
+    if plate_mask is None:
+        fallback_holes = detect_holes_full_frame(image, min_area, max_area)
+        if fallback_holes:
+            return {"plate_mask": None, "plate_contour": None,
+                    "plate_bbox": None, "holes": fallback_holes,
+                    "error": None, "fallback": "full_frame"}
+        return {"plate_mask": None, "plate_contour": None, "plate_bbox": None,
+                "holes": [], "error": "Could not isolate the dark plate silhouette."}
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    plate_pixels = gray[plate_mask > 0]
+    threshold_value = max(90, int(np.median(plate_pixels) + 40)) if len(plate_pixels) else 110
+    contour_pool = []
+    for threshold in (threshold_value, 128, 150):
+        _, binary = cv2.threshold(blur, threshold, 255, cv2.THRESH_BINARY)
+        inside = cv2.bitwise_and(binary, binary, mask=plate_mask)
+        contours, _ = cv2.findContours(
+            inside, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for contour in contours:
+            area = cv2.contourArea(contour)
+            if min_area <= area <= max_area:
+                contour_pool.append(contour)
+    unique = []
+    for contour in contour_pool:
+        (cx, cy), radius = cv2.minEnclosingCircle(contour)
+        if not any(np.hypot(cx - item[0], cy - item[1]) < 8.0 for item in unique):
+            unique.append((cx, cy, radius, contour))
+    holes = []
+    for cx, cy, radius, contour in unique:
+        holes.append({"center": [float(cx), float(cy)],
+                      "size": float(radius * 2.0), "radius": float(radius),
+                      "area": float(cv2.contourArea(contour)), "contour": contour})
+    holes.sort(key=lambda item: (round(item["center"][1] / 60.0), item["center"][0]))
+    return {"plate_mask": plate_mask, "plate_contour": plate_contour,
+            "plate_bbox": bbox, "holes": holes, "error": None}
+
+
+def match_hole_pattern(ref_centers, live_centers, ratio_tol=0.05):
+    """Cocokkan dua pola pusat lubang tanpa poligon plat (affine dari segitiga
+    acuan, lalu verifikasi jumlah inlier). Dipakai pipeline ini untuk
+    menetapkan identitas L01..L11 pada lubang yang terdeteksi.
+    Kembalikan {"mapping": {ref_idx: live_idx}, "inliers": int,
+    "ambiguous": bool} atau None."""
+    ref = np.asarray(ref_centers, dtype=np.float64)
+    live = np.asarray(live_centers, dtype=np.float64)
+    if len(ref) < 3 or len(live) < 3:
+        return None
+
+    def _nn_scale(pts):
+        d = np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=2)
+        np.fill_diagonal(d, np.inf)
+        return float(np.median(d.min(axis=1)))
+
+    gate = max(10.0, 0.30 * _nn_scale(live))
+    centroid = ref.mean(axis=0)
+    i0 = int(np.argmax(np.linalg.norm(ref - centroid, axis=1)))
+    i1 = int(np.argmax(np.linalg.norm(ref - ref[i0], axis=1)))
+    line = ref[i1] - ref[i0]
+    rel = ref - ref[i0]
+    cross_z = line[0] * rel[:, 1] - line[1] * rel[:, 0]
+    dists = np.abs(cross_z) / (np.linalg.norm(line) + 1e-9)
+    i2 = int(np.argmax(dists))
+    tri_ref_idx = [i0, i1, i2]
+    tri_ref = ref[tri_ref_idx]
+    ref_sides = sorted([float(np.linalg.norm(tri_ref[0] - tri_ref[1])),
+                        float(np.linalg.norm(tri_ref[1] - tri_ref[2])),
+                        float(np.linalg.norm(tri_ref[2] - tri_ref[0]))])
+    if ref_sides[0] <= 0:
+        return None
+    ref_ratios = np.array(ref_sides) / ref_sides[2]
+    candidates = []
+    n = len(live)
+    for a in range(n):
+        for b in range(a + 1, n):
+            for c in range(b + 1, n):
+                tri = live[[a, b, c]]
+                sides = sorted([float(np.linalg.norm(tri[0] - tri[1])),
+                                float(np.linalg.norm(tri[1] - tri[2])),
+                                float(np.linalg.norm(tri[2] - tri[0]))])
+                if sides[0] <= 0:
+                    continue
+                ratios = np.array(sides) / sides[2]
+                if np.max(np.abs(ratios - ref_ratios)) > ratio_tol:
+                    continue
+                candidates.append((a, b, c))
+    if not candidates:
+        return None
+    scored = []
+    for cand in candidates:
+        live_tri = live[list(cand)]
+        for perm in itertools.permutations(range(3)):
+            src = tri_ref.astype(np.float32)
+            dst = live_tri[list(perm)].astype(np.float32)
+            affine = cv2.getAffineTransform(src, dst)
+            proj = ref @ affine[:, :2].T + affine[:, 2]
+            d = np.linalg.norm(live[None, :, :] - proj[:, None, :], axis=2)
+            nearest = d.argmin(axis=1)
+            dist = d[np.arange(len(ref)), nearest]
+            inl = dist <= gate
+            if inl.sum() < 3:
+                continue
+            rms = float(np.sqrt(np.mean(dist[inl] ** 2)))
+            scored.append((int(inl.sum()), rms, affine, nearest, dist))
+    if not scored:
+        return None
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    best = scored[0]
+    ambiguous = False
+    if len(scored) > 1:
+        second = scored[1]
+        if second[0] == best[0] and second[1] <= best[1] * 1.15 + 1.0:
+            if not np.array_equal(second[3], best[3]):
+                ambiguous = True
+    _count, _rms, _affine, nearest, dist = best
+    mapping = {i: int(nearest[i]) for i in range(len(ref)) if dist[i] <= gate}
+    by_live = {}
+    for i, j in mapping.items():
+        if j not in by_live or dist[i] < by_live[j][0]:
+            by_live[j] = (float(dist[i]), i)
+    mapping = {i: j for j, (_d, i) in by_live.items()}
+    return {"mapping": mapping, "inliers": len(mapping), "ambiguous": ambiguous}
+
+
+def detect_holes_dark(img):
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    blur = cv2.GaussianBlur(gray, (9, 9), 0)
+    otsu, _ = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    _, b = cv2.threshold(blur, otsu, 255, cv2.THRESH_BINARY)
+    cnts, hier = cv2.findContours(b, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if hier is None or len(cnts) == 0:
+        return [], "hierarki kosong"
+    hier = hier[0]
+    big = int(np.argmax([cv2.contourArea(c) for c in cnts]))
+    children = [i for i in range(len(cnts)) if hier[i][3] == big]
+    if not children:
+        return [], "backlight tidak punya anak"
+    plate_idx = max(children, key=lambda i: cv2.contourArea(cnts[i]))
+    if cv2.contourArea(cnts[plate_idx]) < 100000:
+        return [], "plat tidak ketemu"
+    mask = np.zeros(gray.shape, dtype=np.uint8)
+    cv2.drawContours(mask, [cnts[plate_idx]], -1, 255, -1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    mask = cv2.erode(mask, kernel, iterations=2)
+    blur5 = cv2.GaussianBlur(gray, (5, 5), 0)
+    pool = []
+    for t in (int(otsu), 80, 100, 120):
+        _, bb = cv2.threshold(blur5, t, 255, cv2.THRESH_BINARY)
+        inside = cv2.bitwise_and(bb, bb, mask=mask)
+        cs, _ = cv2.findContours(inside, cv2.RETR_EXTERNAL,
+                                 cv2.CHAIN_APPROX_SIMPLE)
+        for c in cs:
+            a = cv2.contourArea(c)
+            if 30 <= a <= 2000000:
+                pool.append(c)
+    uniq = []
+    for c in pool:
+        (cx, cy), r = cv2.minEnclosingCircle(c)
+        if not any(np.hypot(cx - u[0], cy - u[1]) < 8.0 for u in uniq):
+            uniq.append((cx, cy, r, c))
+    holes = [{"center": [float(cx), float(cy)], "radius": float(r),
+              "area": float(cv2.contourArea(c)), "contour": c}
+             for cx, cy, r, c in uniq]
+    holes.sort(key=lambda h: (round(h["center"][1] / 60.0), h["center"][0]))
+    return holes, f"dark-hierarchy otsu={otsu:.0f} kandidat={len(holes)}"
+
+
+
+
+# ---------------------------------------------------------------------------
+# Deteksi + crop (pola run_edsr_subset.py: identitas lubang HANYA
+# pattern-match geometri, TANPA cross-check GT).
+# ---------------------------------------------------------------------------
+def detect_and_match(img):
+    """Deteksi 11 lubang + pattern-match ke REF_CENTERS (di-scale ke lebar
+    foto). Kembalikan (holes_terurut_L01..L11, orientasi_deg, info) atau
+    raise RuntimeError."""
+    h, w = img.shape[:2]
+    scale = w / 3840.0
+    ref_centers = [(REF_CENTERS[l][0] * scale, REF_CENTERS[l][1] * scale)
+                   for l in LIDS]
+    attempts = []
+    holes, det_info = detect_holes_dark(img)
+    attempts.append(("dark", len(holes)))
+    if len(holes) < 11:
+        holes = detect_holes_full_frame(img)
+        attempts.append(("fullframe", len(holes)))
+    if len(holes) < 11:
+        det = detect_plate_and_holes(img)
+        holes = det.get("holes", [])
+        attempts.append(("plate_roi", len(holes)))
+    if len(holes) < 11:
+        raise RuntimeError(f"deteksi hanya {len(holes)}/11 lubang "
+                           f"(percobaan: {attempts}; dark: {det_info})")
+    live = [tuple(hh["center"]) for hh in holes]
+    pat = match_hole_pattern(ref_centers, live)
+    if pat is None or pat["inliers"] != 11:
+        raise RuntimeError(f"pattern-match gagal: {pat}")
+    src = np.array(ref_centers, dtype=np.float64)
+    dst = np.array([live[pat["mapping"][i]] for i in range(11)],
+                   dtype=np.float64)
+    A = np.column_stack([src, np.ones(11)])
+    coef, *_ = np.linalg.lstsq(A, dst, rcond=None)
+    M = coef[:2, :].T
+    ang = math.degrees(math.atan2(M[1, 0], M[0, 0]))
+    orient = snap90(ang)
+    ordered = [holes[pat["mapping"][i]] for i in range(11)]
+    info = (f"deteksi {attempts} orient={orient} "
+            f"(sudut affine {ang:.2f})")
+    return ordered, orient, info
+
+
+def extract_crops(gray, holes):
+    """Potong 11 crop lubang (gray, sisi = 3.1 * d_px di sekitar pusat
+    live). Kembalikan {hole_id: crop_gray}. Crop kosong dilewati."""
+    crops = {}
+    for lid, hole in zip(LIDS, holes):
+        cx, cy = hole["center"]
+        d_px = 2.0 * hole["radius"]
+        side = int(round(CROP_FACTOR * d_px))
+        x0 = int(round(cx - side / 2))
+        y0 = int(round(cy - side / 2))
+        x0c, y0c = max(0, x0), max(0, y0)
+        x1c = min(gray.shape[1], x0 + side)
+        y1c = min(gray.shape[0], y0 + side)
+        crop = gray[y0c:y1c, x0c:x1c]
+        if crop.size == 0:
+            continue
+        crops[lid] = crop
+    return crops
+
+
+# ---------------------------------------------------------------------------
+# Lokasi kode SR
+# ---------------------------------------------------------------------------
+def _is_repo_root(path):
+    return os.path.isfile(os.path.join(path, "core", "sr_engine",
+                                       "runner.py"))
+
+
+def _is_sr_engine_dir(path):
+    return os.path.isfile(os.path.join(path, "runner.py"))
+
+
+def locate_ui_engine(script_dir, sr_root_arg):
+    """Cari repo root UI (berisi core/sr_engine/runner.py).
+    Kembalikan (repo_root, sr_engine_dir) atau (None, None)."""
+    cands = []
+    if sr_root_arg:
+        cands.append(sr_root_arg)
+    cands.append(script_dir)
+    cands.append(os.getcwd())
+    for c in cands:
+        if not c:
+            continue
+        if _is_repo_root(c):
+            return c, os.path.join(c, "core", "sr_engine")
+        if _is_sr_engine_dir(c):
+            return os.path.dirname(c), c
+    return None, None
+
+
+def locate_clean_root(script_dir, clean_root_arg):
+    """Cari root skripsi-clean (berisi src/models.py + config.py)."""
+    cands = []
+    if clean_root_arg:
+        cands.append(clean_root_arg)
+    cands.append(os.path.join(script_dir, "skripsi-clean"))
+    cands.append(os.path.join(os.getcwd(), "skripsi-clean"))
+    cands.append(os.path.expanduser("~/workspace/skripsi-clean"))
+    for c in cands:
+        if c and os.path.isfile(os.path.join(c, "src", "models.py")):
+            return c
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Jalankan satu model SR di thread daemon dengan timeout (supaya model
+# yang macet tidak menggantung seluruh run).
+# ---------------------------------------------------------------------------
+def _run_with_timeout(fn, timeout, label):
+    """Jalankan fn() di thread daemon, tunggu sampai timeout detik.
+    Kembalikan (ok, hasil_atau_pesan_error)."""
+    box = {}
+
+    def _target():
+        try:
+            box["result"] = fn()
+        except Exception as exc:  # noqa: BLE001
+            box["error"] = f"{type(exc).__name__}: {exc}"
+
+    th = __import__("threading").Thread(target=_target, daemon=True)
+    th.start()
+    th.join(timeout)
+    if th.is_alive():
+        return False, (f"{label} timeout setelah {timeout} dtk "
+                       f"(engine masih jalan di latar, dilewati)")
+    if "error" in box:
+        return False, f"{label} gagal: {box['error']}"
+    return True, box.get("result")
+
+
+def run_ui_model(model_key, crops_bgr, work_dir, sr_engine_dir, timeout):
+    """SR satu model lewat UI runner.run_engine_batch (subprocess).
+    model_key: edsr/hat/realesrgan. Kembalikan dict lid->BGR x4.
+    Melempar RuntimeError bila import/engine gagal."""
+    ui_name = {"edsr": "EDSR", "hat": "HAT",
+               "realesrgan": "Real-ESRGAN"}[model_key]
+    repo_root = os.path.dirname(os.path.dirname(sr_engine_dir))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    try:
+        from core.sr_engine import runner  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"import core.sr_engine.runner gagal: {exc}")
+    os.makedirs(work_dir, exist_ok=True)
+
+    def _call():
+        return runner.run_engine_batch(ui_name, dict(crops_bgr), work_dir)
+
+    ok, res = _run_with_timeout(_call, timeout, f"UI {ui_name}")
+    if not ok:
+        raise RuntimeError(res)
+    out = res
+    missing = [l for l in LIDS if l not in out]
+    if missing:
+        raise RuntimeError(f"UI {ui_name} tidak menghasilkan crop: {missing}")
+    return out
+
+
+def run_clean_model(model_key, crops_bgr, clean_root):
+    """SR satu model lewat skripsi-clean src (in-process, torch).
+    Kembalikan dict lid->BGR x4. Melempar RuntimeError bila gagal
+    (termasuk bobot belum ada — pesan FileNotFoundError-nya jelas)."""
+    name, tier = CLEAN_TIERS[model_key]
+    if clean_root not in sys.path:
+        sys.path.insert(0, clean_root)
+    try:
+        from src import models, sr  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"import skripsi-clean gagal: {exc}")
+    try:
+        net, dev = models.load_model(name, tier, SR_SCALE)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"muat bobot {name} {tier or ''} x{SR_SCALE} "
+                           f"gagal: {exc}")
+    out = {}
+    errors = []
+    for lid, bgr in crops_bgr.items():
+        try:
+            out[lid] = sr.upscale(bgr, name, SR_SCALE, tier=tier,
+                                  net=net, dev=dev)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{lid}: {exc}")
+    if not out:
+        raise RuntimeError("skripsi-clean: semua crop gagal: "
+                           + "; ".join(errors))
+    if errors:
+        print(f"  [peringatan] skripsi-clean {name}: crop gagal: "
+              + "; ".join(errors), flush=True)
+    return out
+
+
+def clean_weights_exist(model_key, clean_root):
+    """Cek bobot skripsi-clean ada (tanpa import torch)."""
+    if not clean_root:
+        return False
+    try:
+        sys.path.insert(0, clean_root) if clean_root not in sys.path else None
+        import config as clean_config  # noqa: PLC0415
+        name, tier = CLEAN_TIERS[model_key]
+        rel = clean_config.WEIGHT_FILES.get((name, tier, SR_SCALE))
+        if rel is None:
+            return False
+        return (clean_config.MODELS_DIR / rel).exists()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def upscale_model(model_key, crops_gray, work_dir, sr_engine_dir,
+                  clean_root, timeout, offline):
+    """Upscale 11 crop dengan satu model SR. Urutan: UI engine dulu,
+    lalu fallback skripsi-clean. Kembalikan (dict lid->gray x4, info)
+    atau (None, alasan_skip)."""
+    crops_bgr = {lid: cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)
+                 for lid, g in crops_gray.items()}
+    # --offline: jangan sentuh network; UI hanya bila bobot sudah ada.
+    if offline and sr_engine_dir:
+        wf = os.path.join(work_dir, UI_WEIGHT_FILES[model_key])
+        if not os.path.isfile(wf):
+            ui_note = (f"bobot UI belum ada di {work_dir} "
+                       f"({UI_WEIGHT_FILES[model_key]})")
+        else:
+            ui_note = None
+    else:
+        ui_note = None
+    if sr_engine_dir and ui_note is None:
+        try:
+            out_bgr = run_ui_model(model_key, crops_bgr, work_dir,
+                                   sr_engine_dir, timeout)
+            out = {lid: cv2.cvtColor(b, cv2.COLOR_BGR2GRAY)
+                   for lid, b in out_bgr.items()}
+            return out, "UI"
+        except Exception as exc:  # noqa: BLE001
+            ui_note = f"UI gagal: {exc}"
+    elif sr_engine_dir is None:
+        ui_note = "kode UI core/sr_engine tidak ditemukan"
+    # Fallback skripsi-clean.
+    if clean_root:
+        try:
+            out_bgr = run_clean_model(model_key, crops_bgr, clean_root)
+            out = {lid: cv2.cvtColor(b, cv2.COLOR_BGR2GRAY)
+                   for lid, b in out_bgr.items()}
+            return out, "skripsi-clean"
+        except Exception as exc:  # noqa: BLE001
+            clean_note = f"skripsi-clean gagal: {exc}"
+    else:
+        clean_note = "skripsi-clean tidak ditemukan"
+    return None, (f"{ui_note}; {clean_note}" if ui_note else clean_note)
+
+
+# ---------------------------------------------------------------------------
+# Ukur + ringkas
+# ---------------------------------------------------------------------------
+def measure_crops(crops_gray, scale, mmpp):
+    """MIC tiap crop. Kembalikan {lid: (d_mm_atau_None, status)}.
+    mmpp_eff = mmpp / scale (d_px di gambar x4 dibagi 4)."""
+    mmpp_eff = mmpp / float(scale)
+    res = {}
+    for lid in LIDS:
+        crop = crops_gray.get(lid)
+        if crop is None:
+            res[lid] = (None, "crop-hilang")
+            continue
+        try:
+            out = measure_hole_mic(crop, scale=float(scale))
+        except Exception as exc:  # noqa: BLE001
+            res[lid] = (None, f"mic-error: {exc}")
+            continue
+        if "diameter_px" in out and math.isfinite(out["diameter_px"]):
+            res[lid] = (float(out["diameter_px"]) * mmpp_eff, "ok")
+        else:
+            res[lid] = (None, f"mic-gagal: {out.get('error', '?')}")
+    return res
+
+
+def summarize(measured):
+    """Statistik per model dari {lid: (d_mm_atau_None, status)}.
+    Kembalikan dict bias/mae/sd/maxae/lolos + list error (hanya lubang
+    yang terukur; lubang gagal dihitung TIDAK lolos)."""
+    errs, lolos = [], 0
+    for lid in LIDS:
+        d_mm, _st = measured.get(lid, (None, "?"))
+        gt = GT_VMS[lid]
+        if d_mm is None or not math.isfinite(d_mm):
+            continue
+        err = d_mm - gt
+        errs.append(err)
+        if abs(err) <= tol(gt):
+            lolos += 1
+    if not errs:
+        return {"bias": None, "mae": None, "sd": None, "maxae": None,
+                "lolos": 0, "n_ukur": 0}
+    arr = np.array(errs, dtype=float)
+    sd = float(arr.std(ddof=1)) if len(arr) > 1 else 0.0
+    return {"bias": float(arr.mean()), "mae": float(np.abs(arr).mean()),
+            "sd": sd, "maxae": float(np.abs(arr).max()),
+            "lolos": int(lolos), "n_ukur": int(len(arr))}
+
+
+def _fmt(x, nd=4):
+    return "" if x is None else f"{x:.{nd}f}"
+
+
+def print_model_table(photo_file, model, measured, summ, lolos_raw):
+    """Tabel per lubang + ringkasan satu model ke console."""
+    print(f"\n=== {model.upper()} (x{SR_SCALE if model != 'raw' else 1}) "
+          f"— {photo_file} ===")
+    print(f"{'lubang':>6} {'terukur_mm':>10} {'GT_mm':>7} "
+          f"{'selisih_mm':>10}  lolos")
+    for lid in LIDS:
+        d_mm, st = measured.get(lid, (None, "?"))
+        gt = GT_VMS[lid]
+        if d_mm is None:
+            print(f"{lid:>6} {'--':>10} {gt:7.3f} {'--':>10}  "
+                  f"tidak ({st})")
+        else:
+            err = d_mm - gt
+            ok = abs(err) <= tol(gt)
+            print(f"{lid:>6} {d_mm:10.4f} {gt:7.3f} {err:+10.4f}  "
+                  f"{'YA' if ok else 'tidak'}")
+    if summ["bias"] is None:
+        print("RINGKASAN: tidak ada lubang terukur")
+        return
+    delta = summ["lolos"] - lolos_raw if lolos_raw is not None else None
+    kata = ""
+    if delta is not None:
+        kata = (" — NAIK +%d dari RAW" % delta if delta > 0 else
+                " — TURUN %d dari RAW" % delta if delta < 0 else
+                " — SAMA dengan RAW")
+    print(f"RINGKASAN {model.upper()}: bias {summ['bias']:+.4f} mm | "
+          f"MAE {summ['mae']:.4f} | SD {summ['sd']:.4f} | "
+          f"MaxAE {summ['maxae']:.4f} | lolos {summ['lolos']}/11{kata}")
+
+
+# ---------------------------------------------------------------------------
+# CSV (append)
+# ---------------------------------------------------------------------------
+def append_csv(csv_path, photo_file, model, scale, measured, summ,
+               lolos_raw, seconds, status="ok", catatan=""):
+    """Tulis 11 baris detail + 1 baris ringkasan (append; header hanya
+    bila file baru/kosong)."""
+    need_header = (not os.path.isfile(csv_path)
+                   or os.path.getsize(csv_path) == 0)
+    delta = (summ["lolos"] - lolos_raw
+             if (summ["lolos"] is not None and lolos_raw is not None)
+             else "")
+    with open(csv_path, "a", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
+        if need_header:
+            w.writeheader()
+        for lid in LIDS:
+            d_mm, st = measured.get(lid, (None, "?"))
+            gt = GT_VMS[lid]
+            if d_mm is None:
+                w.writerow({"photo_file": photo_file, "model": model,
+                            "scale": scale, "hole_id": lid, "d_mm": "",
+                            "gt_mm": f"{gt:.3f}", "err_mm": "",
+                            "pass": 0, "bias": "", "mae": "", "sd": "",
+                            "maxae": "", "lolos": "", "lolos_raw": "",
+                            "delta_lolos": "", "status": st,
+                            "seconds": seconds, "catatan": catatan})
+            else:
+                err = d_mm - gt
+                w.writerow({"photo_file": photo_file, "model": model,
+                            "scale": scale, "hole_id": lid,
+                            "d_mm": f"{d_mm:.4f}", "gt_mm": f"{gt:.3f}",
+                            "err_mm": f"{err:+.4f}",
+                            "pass": 1 if abs(err) <= tol(gt) else 0,
+                            "bias": "", "mae": "", "sd": "", "maxae": "",
+                            "lolos": "", "lolos_raw": "", "delta_lolos": "",
+                            "status": "ok", "seconds": seconds,
+                            "catatan": catatan})
+        w.writerow({"photo_file": photo_file, "model": model, "scale": scale,
+                    "hole_id": "RINGKASAN", "d_mm": "", "gt_mm": "",
+                    "err_mm": "", "pass": "",
+                    "bias": _fmt(summ["bias"]), "mae": _fmt(summ["mae"]),
+                    "sd": _fmt(summ["sd"]), "maxae": _fmt(summ["maxae"]),
+                    "lolos": summ["lolos"],
+                    "lolos_raw": lolos_raw if lolos_raw is not None else "",
+                    "delta_lolos": delta, "status": status,
+                    "seconds": seconds, "catatan": catatan})
+
+
+def append_skip_row(csv_path, photo_file, model, reason, seconds=0.0):
+    """Satu baris ringkasan untuk model yang di-skip."""
+    need_header = (not os.path.isfile(csv_path)
+                   or os.path.getsize(csv_path) == 0)
+    with open(csv_path, "a", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
+        if need_header:
+            w.writeheader()
+        w.writerow({"photo_file": photo_file, "model": model,
+                    "scale": SR_SCALE, "hole_id": "RINGKASAN", "d_mm": "",
+                    "gt_mm": "", "err_mm": "", "pass": "", "bias": "",
+                    "mae": "", "sd": "", "maxae": "", "lolos": "",
+                    "lolos_raw": "", "delta_lolos": "", "status": "skip",
+                    "seconds": seconds, "catatan": reason})
+
+
+# ---------------------------------------------------------------------------
+# MAIN
+# ---------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser(
+        description="Ukur SATU foto plat dengan SATU atau SEMUA model SR "
+                    "(RAW, Bicubic, EDSR, HAT, Real-ESRGAN — semua x4, "
+                    "diukur MIC_PY yang sama). Jawabannya: apakah SR "
+                    "menaikkan foto 9/11 jadi 11/11?",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Contoh:\n"
+               "  python ukur_satu_with_model.py --input foto.png\n"
+               "  python ukur_satu_with_model.py --input foto.png --model edsr\n"
+               "  python ukur_satu_with_model.py --input foto.png --output hasil.csv\n"
+               "  python ukur_satu_with_model.py --input foto.png --offline\n"
+               "     (tanpa unduh: SR hanya bila bobot sudah ada di laptop)\n"
+               "Loop 113 foto 9/11 (Windows cmd):\n"
+               "  for /f %f in (foto_9per11.txt) do python "
+               "ukur_satu_with_model.py --input D:\\captures\\%f "
+               "--output hasil_9per11.csv")
+    ap.add_argument("--input", required=True,
+                    help="path foto (png/jpg, 4K/2K/1080/720)")
+    ap.add_argument("--model", default="all",
+                    choices=["raw", "bicubic", "edsr", "hat", "realesrgan",
+                             "real-esrgan", "all"],
+                    help="model yang dijalankan (default: all = kelimanya)")
+    ap.add_argument("--output", default=None,
+                    help="CSV hasil (append; default: <nama-foto>_hasil.csv "
+                         "di samping foto)")
+    ap.add_argument("--sr-root", default=None,
+                    help="root repo UI (berisi core/sr_engine) bila script "
+                         "tidak di root repo; default: folder script ini")
+    ap.add_argument("--sr-work-dir", default=None,
+                    help="folder kerja engine SR (cache repo+bobot; "
+                         "default: <root-repo>/sr_work)")
+    ap.add_argument("--clean-root", default=None,
+                    help="root skripsi-clean (fallback EDSR/HAT/Real-ESRGAN; "
+                         "default: dicari otomatis)")
+    ap.add_argument("--offline", action="store_true",
+                    help="jangan unduh apa pun: model SR hanya jalan bila "
+                         "bobotnya sudah ada di laptop")
+    ap.add_argument("--timeout", type=int, default=1800,
+                    help="batas waktu per model SR, detik (default: 1800)")
+    ap.add_argument("--keep-work", action="store_true",
+                    help="jangan hapus folder kerja sementara (crop + "
+                         "hasil SR) setelah selesai")
+    args = ap.parse_args()
+
+    model = "realesrgan" if args.model == "real-esrgan" else args.model
+    wanted = MODELS_ALL if model == "all" else [model]
+    photo_path = args.input
+    photo_file = os.path.basename(photo_path)
+    stem = os.path.splitext(photo_file)[0]
+    out_csv = args.output or os.path.join(
+        os.path.dirname(os.path.abspath(photo_path)), f"{stem}_hasil.csv")
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    t0 = time.time()
+
+    img = cv2.imread(photo_path)
+    if img is None:
+        print(f"GAGAL baca foto: {photo_path}")
+        return 2
+    h, w = img.shape[:2]
+    mmpp = MMPP_W_PLAT_4K / (w / 3840.0)
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    print(f"foto {photo_file} {w}x{h}  gray mean {gray.mean():.1f}  "
+          f"mm/px w_plat {mmpp:.5f}")
+
+    # Lokasi kode SR.
+    repo_root, sr_engine_dir = locate_ui_engine(script_dir, args.sr_root)
+    clean_root = locate_clean_root(script_dir, args.clean_root)
+    work_dir = args.sr_work_dir or (os.path.join(repo_root, "sr_work")
+                                    if repo_root else
+                                    os.path.join(script_dir, "sr_work"))
+    print(f"UI engine: {sr_engine_dir or 'TIDAK DITEMUKAN'}")
+    print(f"skripsi-clean: {clean_root or 'TIDAK DITEMUKAN'}")
+    print(f"folder kerja SR: {work_dir}")
+
+    # Deteksi + crop (sekali, dipakai semua model).
+    try:
+        holes, orient, det_info = detect_and_match(img)
+    except Exception as exc:  # noqa: BLE001
+        print(f"GAGAL deteksi 11/11: {exc}")
+        append_skip_row(out_csv, photo_file, "SEMUA",
+                        f"deteksi gagal: {exc}", round(time.time() - t0, 1))
+        print(f"(dicatat di {out_csv})")
+        return 1
+    print(f"deteksi OK: {det_info}")
+    crops = extract_crops(gray, holes)
+    if len(crops) != 11:
+        missing = [l for l in LIDS if l not in crops]
+        print(f"GAGAL crop untuk: {missing}")
+        append_skip_row(out_csv, photo_file, "SEMUA",
+                        f"crop gagal: {missing}", round(time.time() - t0, 1))
+        return 1
+
+    work_tmp = tempfile.mkdtemp(prefix="ukur_model_", dir=script_dir)
+    if args.keep_work:
+        print(f"folder kerja sementara: {work_tmp}")
+
+    results = {}   # model -> (measured, summ)
+    lolos_raw = None
+    try:
+        for m in wanted:
+            t_m = time.time()
+            try:
+                if m == "raw":
+                    measured = measure_crops(crops, 1.0, mmpp)
+                    summ = summarize(measured)
+                    lolos_raw = summ["lolos"]
+                    print_model_table(photo_file, m, measured, summ, None)
+                    append_csv(out_csv, photo_file, m, 1, measured, summ,
+                               None, round(time.time() - t_m, 1))
+                    results[m] = (measured, summ)
+                elif m == "bicubic":
+                    try:
+                        up = {lid: cv2.resize(g, None, fx=SR_SCALE,
+                                              fy=SR_SCALE,
+                                              interpolation=cv2.INTER_CUBIC)
+                              for lid, g in crops.items()}
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"BICUBIC gagal: {exc}")
+                        append_skip_row(
+                            out_csv, photo_file, m, f"bicubic gagal: {exc}",
+                            round(time.time() - t_m, 1))
+                        continue
+                    measured = measure_crops(up, float(SR_SCALE), mmpp)
+                    summ = summarize(measured)
+                    print_model_table(photo_file, m, measured, summ,
+                                      lolos_raw)
+                    append_csv(out_csv, photo_file, m, SR_SCALE, measured,
+                               summ, lolos_raw, round(time.time() - t_m, 1))
+                    results[m] = (measured, summ)
+                else:
+                    up_gray, info = upscale_model(
+                        m, crops, work_dir, sr_engine_dir, clean_root,
+                        args.timeout, args.offline)
+                    if up_gray is None:
+                        print(f"\n=== {m.upper()} DILEWATI: {info} ===")
+                        append_skip_row(out_csv, photo_file, m, info,
+                                        round(time.time() - t_m, 1))
+                        continue
+                    print(f"\n[{m.upper()} via {info}]")
+                    measured = measure_crops(up_gray, float(SR_SCALE), mmpp)
+                    summ = summarize(measured)
+                    print_model_table(photo_file, m, measured, summ,
+                                      lolos_raw)
+                    append_csv(out_csv, photo_file, m, SR_SCALE, measured,
+                               summ, lolos_raw, round(time.time() - t_m, 1))
+                    results[m] = (measured, summ)
+            except Exception as exc:  # noqa: BLE001
+                print(f"\n=== {m.upper()} GAGAL (tidak menghentikan run): "
+                      f"{type(exc).__name__}: {exc} ===")
+                append_skip_row(out_csv, photo_file, m,
+                                f"gagal: {type(exc).__name__}: {exc}",
+                                round(time.time() - t_m, 1))
+                continue
+    finally:
+        if not args.keep_work:
+            import shutil
+            shutil.rmtree(work_tmp, ignore_errors=True)
+
+    # Perbandingan akhir lawan RAW (foto yang sama).
+    print(f"\n===== HASIL AKHIR — {photo_file} "
+          f"({round(time.time() - t0, 1)} dtk) =====")
+    if lolos_raw is None:
+        print("RAW tidak jalan, jadi tidak ada pembanding.")
+    else:
+        print(f"RAW: lolos {lolos_raw}/11")
+        for m in wanted:
+            if m == "raw" or m not in results:
+                continue
+            s = results[m][1]
+            d = s["lolos"] - lolos_raw
+            kata = ("NAIK +%d -> SR MENAIKKAN" % d if d > 0 else
+                    "TURUN %d -> SR MERUSAK" % d if d < 0 else
+                    "SAMA — SR tidak mengubah")
+            print(f"{m.upper()}: lolos {s['lolos']}/11 ({kata}; "
+                  f"bias {s['bias']:+.4f}, MAE {s['mae']:.4f})")
+    print(f"Hasil ditambah ke: {out_csv}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
