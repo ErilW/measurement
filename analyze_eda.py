@@ -1265,7 +1265,9 @@ def main(argv=None):
     ap.add_argument("--input", dest="input_opt", default=None,
                     help="CSV hasil measure_eda.py")
     ap.add_argument("--out-dir", default=None,
-                    help="Folder keluaran (default: <folder input>/eda_report)")
+                    help="Folder keluaran (default: <folder input>/"
+                         "eda_report_<nama-file-csv>, unik per input "
+                         "supaya tidak menimpa report sebelumnya)")
     ap.add_argument("--primary", default="mic_otsu_wplat",
                     help="Prefix varian utama, default mic_otsu_wplat "
                          "(dipakai kolom err_<primary>_mm)")
@@ -1299,8 +1301,16 @@ def main(argv=None):
         _alarm("Analisis EDA dibatalkan", "File CSV input tidak ditemukan.")
         return 2
 
-    out_dir = args.out_dir or os.path.join(os.path.dirname(os.path.abspath(in_path)),
-                                           "eda_report")
+    # Default out-dir: folder unik per file input (pakai nama file CSV-nya),
+    # supaya report tidak saling menimpa. Sebelumnya default-nya selalu
+    # "eda_report" di folder yang sama — tiap run menimpa report sebelumnya
+    # (Eril kena timpa berkali-kali). --out-dir eksplisit tetap menang.
+    if args.out_dir:
+        out_dir = args.out_dir
+    else:
+        _stem = os.path.splitext(os.path.basename(in_path))[0]
+        out_dir = os.path.join(os.path.dirname(os.path.abspath(in_path)),
+                               "eda_report_" + _stem)
     os.makedirs(out_dir, exist_ok=True)
 
     try:
