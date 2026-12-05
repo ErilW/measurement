@@ -129,6 +129,11 @@ import sys
 import time
 from datetime import datetime
 
+try:
+    from alarm_notify import send_alarm
+except ImportError:  # alarm_notify.py tidak ada: script tetap jalan, tanpa alarm
+    send_alarm = None
+
 import cv2
 import numpy as np
 
@@ -1984,6 +1989,10 @@ def parse_args(argv=None):
                     help="nilai contrast, dipisah koma (default: 33 saja — "
                          "dikunci, EDA v1 membuktikan tidak berpengaruh; "
                          "override darurat, misal --contrast 33,255)")
+    ap.add_argument("--alarm", action="store_true",
+                    help="bunyi alarm Windows (toast + bunyi looping) saat "
+                         "script selesai atau dibatalkan; matikan lewat "
+                         "tombol di notifikasi")
     args = ap.parse_args(argv)
     try:
         args.resolutions = parse_resolutions(args.resolutions)
@@ -2007,6 +2016,9 @@ def main(argv=None):
     args = parse_args(argv)
     t0 = time.time()
     stamp_hhmm = datetime.now().strftime("%H%M")
+    def _alarm(title, msg):
+        if args.alarm and send_alarm is not None:
+            send_alarm(title, msg)
     if args.dry_run:
         # Path log yang AKAN dibaca untuk resume — dihitung saja, tanpa
         # membuat folder dan tanpa menyentuh kamera. Bila --log-dir tidak
@@ -2024,6 +2036,7 @@ def main(argv=None):
                       args.resolutions, dry_log_csv, args.brightness_levels,
                       args.sat_values, args.contrast_values,
                       args.arduino_port, args.no_arduino)
+        _alarm("Dry-run selesai", "Rencana sweep ditampilkan, kamera tidak disentuh.")
         return 0
 
     # -- root foto & log (D: dulu, fallback C: bila D: tidak bisa ditulis) --
@@ -2032,6 +2045,7 @@ def main(argv=None):
             os.makedirs(args.photo_dir, exist_ok=True)
         except OSError as exc:
             print("ERROR: tidak bisa membuat --photo-dir %s: %s" % (args.photo_dir, exc))
+            _alarm("Sweep dibatalkan", "Tidak bisa membuat --photo-dir.")
             return 1
         photo_dir, photo_note = args.photo_dir, "dipaksa --photo-dir"
     else:
@@ -2042,6 +2056,7 @@ def main(argv=None):
             os.makedirs(args.log_dir, exist_ok=True)
         except OSError as exc:
             print("ERROR: tidak bisa membuat --log-dir %s: %s" % (args.log_dir, exc))
+            _alarm("Sweep dibatalkan", "Tidak bisa membuat --log-dir.")
             return 1
         log_dir, log_note = args.log_dir, "dipaksa --log-dir"
     else:
@@ -2055,6 +2070,7 @@ def main(argv=None):
         os.makedirs(log_dir, exist_ok=True)
     except OSError as exc:
         print("ERROR: tidak bisa membuat folder foto/log: %s" % exc)
+        _alarm("Sweep dibatalkan", "Tidak bisa membuat folder foto/log.")
         return 1
 
     runlog = RunLog(log_dir)
@@ -2106,6 +2122,7 @@ def main(argv=None):
                   "atau pakai --no-arduino untuk testing tanpa kontrol lampu.")
             runlog.line("ARDUINO GAGAL: %s — sweep dibatalkan." % exc)
             runlog.close()
+            _alarm("Sweep dibatalkan", "Arduino gagal dibuka, sweep dibatalkan.")
             return 1
         print("Arduino OK: %s baud %d (PWM 0-255, settle %.1f dtk/level)"
               % (args.arduino_port, args.arduino_baud, ARDUINO_SETTLE_SECONDS))
@@ -2125,12 +2142,14 @@ def main(argv=None):
         print("Kamera tidak bisa dibuka: %s: %s" % (type(exc).__name__, exc))
         runlog.line("Kamera tidak bisa dibuka: %s" % exc)
         runlog.close()
+        _alarm("Sweep dibatalkan", "Kamera tidak bisa dibuka.")
         return 0
     if cam is None:
         print("Kamera tidak ditemukan / tidak bisa dibuka — sweep dibatalkan "
               "(tidak ada foto yang diambil).")
         runlog.line("Kamera tidak ditemukan / tidak bisa dibuka — sweep dibatalkan.")
         runlog.close()
+        _alarm("Sweep dibatalkan", "Kamera tidak ditemukan.")
         return 0
     print("Kamera OK | resolusi: %s | foto: %s (%s) | log: %s (%s)"
           % (", ".join(t for _w, _h, t in args.resolutions),
@@ -2178,6 +2197,9 @@ def main(argv=None):
         runlog.close()
     print(summary_text)
     print("Ringkasan tersimpan di: %s" % os.path.join(log_dir, "summary.txt"))
+    _alarm("Sweep selesai",
+           "Foto diambil: %d | error: %d | %s"
+           % (sweeper.photos_taken, sweeper.error_count, stop_reason))
     return 0
 
 
