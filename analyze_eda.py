@@ -56,6 +56,11 @@ import math
 import os
 import sys
 
+try:
+    from alarm_notify import send_alarm
+except ImportError:  # alarm_notify.py tidak ada: script tetap jalan, tanpa alarm
+    send_alarm = None
+
 import numpy as np
 import pandas as pd
 
@@ -1264,7 +1269,14 @@ def main(argv=None):
     ap.add_argument("--primary", default="mic_otsu_wplat",
                     help="Prefix varian utama, default mic_otsu_wplat "
                          "(dipakai kolom err_<primary>_mm)")
+    ap.add_argument("--alarm", action="store_true",
+                    help="bunyi alarm Windows (toast + bunyi looping) saat "
+                         "script selesai atau dibatalkan; matikan lewat "
+                         "tombol di notifikasi")
     args = ap.parse_args(argv)
+    def _alarm(title, msg):
+        if args.alarm and send_alarm is not None:
+            send_alarm(title, msg)
 
     # Mode ALL-IN: tanpa argumen, resolve file CSV default berurutan.
     in_path = args.input_opt or args.input or resolve_default_input()
@@ -1277,12 +1289,14 @@ def main(argv=None):
         print("Jalankan dengan file CSV sebagai argumen, contoh:",
               file=sys.stderr)
         print("  python analyze_eda.py eda_measurements.csv", file=sys.stderr)
+        _alarm("Analisis EDA dibatalkan", "Tidak ada file CSV input.")
         return 2
     if args.input_opt is None and args.input is None:
         print(f"Mode ALL-IN: file input default dipakai: {in_path}",
               flush=True)
     if not os.path.isfile(in_path):
         print("ERROR: file input tidak ditemukan: %s" % in_path, file=sys.stderr)
+        _alarm("Analisis EDA dibatalkan", "File CSV input tidak ditemukan.")
         return 2
 
     out_dir = args.out_dir or os.path.join(os.path.dirname(os.path.abspath(in_path)),
@@ -1293,9 +1307,11 @@ def main(argv=None):
         df = pd.read_csv(in_path)
     except Exception as e:  # noqa: BLE001
         print("ERROR: gagal membaca CSV: %s" % e, file=sys.stderr)
+        _alarm("Analisis EDA dibatalkan", "Gagal membaca CSV.")
         return 2
     if len(df) == 0:
         print("ERROR: CSV kosong.", file=sys.stderr)
+        _alarm("Analisis EDA dibatalkan", "CSV kosong.")
         return 2
 
     df, err_col, _d_col, penanda_nama_lama = siapkan_df(df, args.primary)
@@ -1399,6 +1415,8 @@ def main(argv=None):
     print("Laporan: %s" % report_path)
     print("CSV: per_setting_metrics.csv, per_hole_story.csv, correlations.csv, "
           "per_resolution_metrics.csv, per_brightness_metrics.csv di %s" % out_dir)
+    _alarm("Analisis EDA selesai",
+           "Foto: %d | baris: %d | laporan tersimpan." % (n_foto, len(df)))
     return 0
 
 
