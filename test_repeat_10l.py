@@ -16,10 +16,11 @@ Kalau combo tidak diberi focus (cuma exposure,PWM), focus dicari lagi
 (peak-find 3 level di sekitar --focus-center, default 448).
 Sat 0, contrast 33, resolusi 4K (bisa diubah --resolution).
 Foto BARU (fresh capture, 10 ulang per setting = 50 foto).
-SATU PERINTAH: motret + langsung ukur (mm/px 10L 0.11592), hasil
-lolos per foto + per setting langsung diprint di akhir. Tidak perlu
-jalankan measure_eda.py terpisah. Pakai --no-measure bila hanya mau
-motret saja.
+SATU PERINTAH: motret + langsung ukur (mm/px 0.11981, kalibrasi
+6 Des 2026: hor 0.11967 + ver 0.11996, median), hasil lolos per
+foto + per setting langsung diprint di akhir. Tidak perlu jalankan
+measure_eda.py terpisah. Pakai --no-measure bila hanya mau motret
+saja.
 
 Pakai:
   python test_repeat_10l.py --dry-run
@@ -258,9 +259,11 @@ def main():
     ap.add_argument("--no-measure", action="store_true",
                     help="hanya motret, JANGAN ukur (default: motret + "
                          "langsung ukur, satu perintah, hasil langsung keluar)")
-    ap.add_argument("--mm-px", type=float, default=0.11592,
+    ap.add_argument("--mm-px", type=float, default=0.11981,
                     help="mm/px kalibrasi w_plat 4K untuk pengukuran "
-                         "(default 0.11592 = 10L)")
+                         "(default 0.11981 = kalibrasi 6 Des 2026, "
+                         "hor 0.11967 + ver 0.11996, median; ganti bila "
+                         "kalibrasi berubah)")
     ap.add_argument("--dry-run", action="store_true",
                     help="tampilkan rencana saja, tanpa menyentuh kamera")
     args = ap.parse_args()
