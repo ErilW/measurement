@@ -57,6 +57,7 @@ Tanpa torch/bobot, RAW + Bicubic tetap jalan dan SR di-skip jelas.
 """
 import argparse
 import csv
+import gc
 import itertools
 import math
 import os
@@ -1454,9 +1455,27 @@ def _done_in_csv(out_csv):
     return done, lolos_raw
 
 
+def _free_gpu():
+    """Kosongkan cache CUDA (bila torch ada) supaya VRAM tidak
+    menumpuk antar chunk. Dipanggil tiap selesai satu chunk."""
+    try:
+        import torch  # noqa: PLC0415
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def run_batch(args, _alarm):
     """Mode batch: proses banyak foto dalam SATU proses; bobot SR
-    dimuat sekali (SRSession), bukan sekali per foto."""
+    dimuat sekali (SRSession), bukan sekali per foto.
+
+    Streaming per chunk (default 50 foto): tiap chunk dideteksi,
+    diukur RAW/Bicubic, di-SR, ditulis ke CSV, lalu DIBUANG dari RAM
+    (del + gc.collect + torch.cuda.empty_cache). Tanpa chunking,
+    semua crop (7.701 foto x 11 crop ~12 GB) + semua hasil SR x4
+    (~190 GB) ditahan di RAM sampai akhir — OOM di laptop 16 GB
+    (kena 6 Des 2026, EDSR 7.701 foto, RTX 3070 Ti)."""
     script_dir = os.path.dirname(os.path.abspath(__file__))
     model = "realesrgan" if args.model == "real-esrgan" else args.model
     wanted = MODELS_ALL if model == "all" else [model]
@@ -1506,113 +1525,132 @@ def run_batch(args, _alarm):
     t0 = time.time()
     n_ok = n_fail = n_skip = 0
     lolos_raw = dict(lolos_raw_csv)
-    # Tahap 1: deteksi + crop foto yang masih butuh proses (cepat,
-    # tanpa model). Foto yang semua modelnya sudah ada di CSV dilewati.
-    staged = []  # (photo_path, photo_file, mmpp, crops, need)
-    for i, photo_path in enumerate(photos, 1):
-        photo_file = os.path.basename(photo_path)
-        need = [m for m in wanted if (photo_file, m) not in done]
-        if not need:
-            n_skip += 1
+    chunk_size = max(1, int(getattr(args, "chunk_size", 50)))
+    n_chunks = (len(photos) + chunk_size - 1) // chunk_size
+    print(f"Streaming per chunk: {chunk_size} foto/chunk, {n_chunks} chunk "
+          f"(RAM dibebaskan tiap chunk — anti OOM).")
+    any_staged = False
+    for ci in range(n_chunks):
+        chunk_paths = photos[ci * chunk_size:(ci + 1) * chunk_size]
+        base = ci * chunk_size
+        # Tahap 1: deteksi + crop foto chunk ini saja (cepat, tanpa
+        # model). Foto yang semua modelnya sudah ada di CSV dilewati.
+        staged = []  # (photo_path, photo_file, mmpp, crops, need)
+        for j, photo_path in enumerate(chunk_paths, 1):
+            i = base + j
+            photo_file = os.path.basename(photo_path)
+            need = [m for m in wanted if (photo_file, m) not in done]
+            if not need:
+                n_skip += 1
+                continue
+            img = cv2.imread(photo_path)
+            if img is None:
+                print(f"[{i}/{len(photos)}] {photo_file}: GAGAL baca — dilewati")
+                n_fail += 1
+                continue
+            h, w = img.shape[:2]
+            if args.mm_px is not None:
+                mmpp = args.mm_px / (w / 3840.0)
+            else:
+                mmpp = MMPP_W_PLAT_4K / (w / 3840.0)
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            try:
+                holes, orient, det_info = detect_and_match(img)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[{i}/{len(photos)}] {photo_file}: deteksi gagal "
+                      f"({exc}) — dilewati")
+                n_fail += 1
+                continue
+            crops = extract_crops(gray, holes)
+            if len(crops) != 11:
+                print(f"[{i}/{len(photos)}] {photo_file}: crop tidak lengkap "
+                      f"({len(crops)}/11) — dilewati")
+                n_fail += 1
+                continue
+            staged.append((photo_path, photo_file, mmpp, crops, need))
+        if not staged:
             continue
-        img = cv2.imread(photo_path)
-        if img is None:
-            print(f"[{i}/{len(photos)}] {photo_file}: GAGAL baca — dilewati")
-            n_fail += 1
-            continue
-        h, w = img.shape[:2]
-        if args.mm_px is not None:
-            mmpp = args.mm_px / (w / 3840.0)
-        else:
-            mmpp = MMPP_W_PLAT_4K / (w / 3840.0)
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        try:
-            holes, orient, det_info = detect_and_match(img)
-        except Exception as exc:  # noqa: BLE001
-            print(f"[{i}/{len(photos)}] {photo_file}: deteksi gagal "
-                  f"({exc}) — dilewati")
-            n_fail += 1
-            continue
-        crops = extract_crops(gray, holes)
-        if len(crops) != 11:
-            print(f"[{i}/{len(photos)}] {photo_file}: crop tidak lengkap "
-                  f"({len(crops)}/11) — dilewati")
-            n_fail += 1
-            continue
-        staged.append((photo_path, photo_file, mmpp, crops, need))
-    if not staged:
+        any_staged = True
+        # Tahap 2: ukur RAW + Bicubic (cepat), dan siapkan crop SR.
+        sr_crops = {m: [] for m in sessions}  # model -> [(photo_file, crops)]
+        for photo_path, photo_file, mmpp, crops, need in staged:
+            t_p = time.time()
+            if "raw" in need:
+                measured, metrics = measure_crops(crops, 1.0, mmpp)
+                summ = summarize(measured)
+                lolos_raw[photo_file] = summ["lolos"]
+                res_raw = resource_snapshot()
+                append_csv(out_csv, photo_file, "raw", 1, measured, summ,
+                           None, round(time.time() - t_p, 1), res=res_raw,
+                           metrics=metrics)
+            if "bicubic" in need:
+                up = {lid: cv2.resize(g, None, fx=SR_SCALE, fy=SR_SCALE,
+                                      interpolation=cv2.INTER_CUBIC)
+                      for lid, g in crops.items()}
+                measured_b, metrics_b = measure_crops(up, float(SR_SCALE), mmpp)
+                summ_b = summarize(measured_b)
+                append_csv(out_csv, photo_file, "bicubic", SR_SCALE,
+                           measured_b, summ_b, lolos_raw.get(photo_file),
+                           round(time.time() - t_p, 1),
+                           res=resource_snapshot(), metrics=metrics_b)
+                del up
+            for m in sessions:
+                if m in need:
+                    sr_crops[m].append((photo_file, crops))
+        # Tahap 3: SR per model untuk chunk ini (bobot sudah dimuat
+        # sekali di SRSession).
+        for m, sess in sessions.items():
+            if not sr_crops[m]:
+                continue
+            if sess.via is None:
+                print(f"[{m}] dilewati: {sess.load_error}")
+                for photo_file, _c in sr_crops[m]:
+                    append_skip_row(out_csv, photo_file, m, sess.load_error,
+                                    0.0, res=resource_snapshot())
+                    n_skip += 1
+                continue
+            print(f"[{m}] upscale {len(sr_crops[m])} foto via {sess.via} ...")
+            up_map = sess.upscale_photos(sr_crops[m])
+            mmpp_by_file = {pf: mm for _p, pf, mm, _c, _n in staged}
+            for photo_file, crops in sr_crops[m]:
+                t_p = time.time()
+                mmpp = mmpp_by_file[photo_file]
+                up_gray, info = up_map.get(photo_file, (None, "?"))
+                if up_gray is None:
+                    print(f"  {photo_file}: {m} gagal ({info})")
+                    append_skip_row(out_csv, photo_file, m, info,
+                                    round(time.time() - t_p, 1),
+                                    res=resource_snapshot())
+                    n_fail += 1
+                    continue
+                measured, metrics = measure_crops(up_gray, float(SR_SCALE), mmpp)
+                summ = summarize(measured)
+                append_csv(out_csv, photo_file, m, SR_SCALE, measured, summ,
+                           lolos_raw.get(photo_file),
+                           round(time.time() - t_p, 1),
+                           res=resource_snapshot(), metrics=metrics)
+                n_ok += 1
+            del up_map
+        # Bebaskan RAM chunk ini sebelum chunk berikut (anti OOM).
+        del staged, sr_crops
+        gc.collect()
+        _free_gpu()
+        print(f"[chunk {ci + 1}/{n_chunks}] selesai — total OK {n_ok}, "
+              f"gagal {n_fail}, skip {n_skip}")
+    if not any_staged:
         print("Tidak ada foto yang perlu diproses "
               "(semua sudah ada di CSV atau gagal deteksi).")
         return 0
-    print(f"Deteksi OK: {len(staged)} foto perlu diproses "
-          f"(skip {n_skip}, gagal: {len(photos) - len(staged) - n_skip})")
-
-    # Tahap 2: ukur RAW + Bicubic (cepat), dan siapkan crop SR.
-    sr_crops = {m: [] for m in sessions}  # model -> [(photo_file, crops)]
-    for photo_path, photo_file, mmpp, crops, need in staged:
-        t_p = time.time()
-        if "raw" in need:
-            measured, metrics = measure_crops(crops, 1.0, mmpp)
-            summ = summarize(measured)
-            lolos_raw[photo_file] = summ["lolos"]
-            res_raw = resource_snapshot()
-            append_csv(out_csv, photo_file, "raw", 1, measured, summ,
-                       None, round(time.time() - t_p, 1), res=res_raw,
-                       metrics=metrics)
-        if "bicubic" in need:
-            up = {lid: cv2.resize(g, None, fx=SR_SCALE, fy=SR_SCALE,
-                                  interpolation=cv2.INTER_CUBIC)
-                  for lid, g in crops.items()}
-            measured_b, metrics_b = measure_crops(up, float(SR_SCALE), mmpp)
-            summ_b = summarize(measured_b)
-            append_csv(out_csv, photo_file, "bicubic", SR_SCALE,
-                       measured_b, summ_b, lolos_raw.get(photo_file),
-                       round(time.time() - t_p, 1),
-                       res=resource_snapshot(), metrics=metrics_b)
-        for m in sessions:
-            if m in need:
-                sr_crops[m].append((photo_file, crops))
-    # Tahap 3: SR per model (bobot sudah dimuat sekali di SRSession).
-    for m, sess in sessions.items():
-        if not sr_crops[m]:
-            continue
-        if sess.via is None:
-            print(f"[{m}] dilewati: {sess.load_error}")
-            for photo_file, _c in sr_crops[m]:
-                append_skip_row(out_csv, photo_file, m, sess.load_error,
-                                0.0, res=resource_snapshot())
-                n_skip += 1
-            continue
-        print(f"[{m}] upscale {len(sr_crops[m])} foto via {sess.via} ...")
-        up_map = sess.upscale_photos(sr_crops[m])
-        mmpp_by_file = {pf: mm for _p, pf, mm, _c, _n in staged}
-        for photo_file, crops in sr_crops[m]:
-            t_p = time.time()
-            mmpp = mmpp_by_file[photo_file]
-            up_gray, info = up_map.get(photo_file, (None, "?"))
-            if up_gray is None:
-                print(f"  {photo_file}: {m} gagal ({info})")
-                append_skip_row(out_csv, photo_file, m, info,
-                                round(time.time() - t_p, 1),
-                                res=resource_snapshot())
-                n_fail += 1
-                continue
-            measured, metrics = measure_crops(up_gray, float(SR_SCALE), mmpp)
-            summ = summarize(measured)
-            append_csv(out_csv, photo_file, m, SR_SCALE, measured, summ,
-                       lolos_raw.get(photo_file),
-                       round(time.time() - t_p, 1),
-                       res=resource_snapshot(), metrics=metrics)
-            n_ok += 1
     dt = time.time() - t0
-    print(f"\n===== BATCH SELESAI — {len(staged)} foto, "
-          f"{dt / 60:.1f} menit ({dt / max(1, len(staged)):.1f} dtk/foto) =====")
+    print(f"\n===== BATCH SELESAI — {len(photos)} foto, "
+          f"{dt / 60:.1f} menit ({dt / max(1, len(photos)):.1f} dtk/foto) =====")
     print(f"SR berhasil: {n_ok} foto-model, gagal: {n_fail}, "
           f"skip: {n_skip}")
     print(f"CSV: {out_csv}")
     _alarm("Batch SR selesai",
-           f"{len(staged)} foto, {dt / 60:.1f} menit. CSV: {out_csv}")
+           f"{len(photos)} foto, {dt / 60:.1f} menit. CSV: {out_csv}")
     return 0
+
 
 
 # ---------------------------------------------------------------------------
@@ -1657,6 +1695,11 @@ def main():
                     help="foto per panggilan engine UI (default 10; "
                          "makin besar makin jarang muat bobot, tapi makin "
                          "besar RAM — 10 foto ~330 MB hasil SR di RAM)")
+    ap.add_argument("--chunk-size", type=int, default=50,
+                    help="foto per chunk streaming (default 50): tiap "
+                         "chunk diproses tuntas lalu dibuang dari RAM. "
+                         "Turunkan (mis. 20) bila RAM/VRAM masih mepet; "
+                         "naikkan bila RAM lega. Anti OOM 6 Des 2026.")
     ap.add_argument("--resume", action="store_true",
                     help="lewati foto yang sudah ada di CSV output "
                          "(photo_file + model) — lanjut run yang terputus")
