@@ -1052,6 +1052,139 @@ def upscale_model(model_key, crops_gray, work_dir, sr_engine_dir,
     return None, (f"{ui_note}; {clean_note}" if ui_note else clean_note)
 
 
+class SRSession:
+    """Satu sesi model SR untuk BANYAK foto. Bobot dimuat SEKALI,
+    bukan sekali per foto (itu yang membuat loop `for` per foto
+    lambat: tiap panggilan memuat ulang bobot ~40 MB + start Python
+    + torch).
+
+    - skripsi-clean: model dimuat sekali (in-process), dipakai ulang
+      untuk semua foto.
+    - UI engine: subprocess dimuat per PANGGILAN engine; jadi crop
+      dari beberapa foto digabung jadi SATU panggilan (batch_size
+      foto per panggilan) supaya bobot tidak dimuat ulang per foto.
+
+    Pakai: buat sekali, lalu panggil upscale_photos() dengan daftar
+    (photo_id, {lid: gray}). Kembalikan {photo_id: (dict lid->gray
+    x4 atau None, info)}.
+    """
+    def __init__(self, model_key, work_dir, sr_engine_dir, clean_root,
+                 timeout, offline, batch_size=10, prefer_clean=False):
+        self.model_key = model_key
+        self.batch_size = max(1, int(batch_size))
+        self.timeout = timeout
+        self.offline = offline
+        self.work_dir = work_dir
+        self.sr_engine_dir = sr_engine_dir
+        self.clean_root = clean_root
+        self.net = None
+        self.dev = None
+        self.via = None
+        self.load_error = ""
+
+        def _load_clean():
+            name, tier = CLEAN_TIERS[model_key]
+            if clean_root not in sys.path:
+                sys.path.insert(0, clean_root)
+            from src import models  # noqa: PLC0415
+            self.net, self.dev = models.load_model(name, tier, SR_SCALE)
+            self.via = "skripsi-clean"
+
+        def _use_ui():
+            if offline:
+                wf = os.path.join(work_dir, UI_WEIGHT_FILES[model_key])
+                if not os.path.isfile(wf):
+                    self.load_error = (f"bobot UI belum ada di {work_dir}")
+                    return False
+            self.via = "UI"
+            return True
+
+        # Urutan jalur: default UI dulu (sama seperti mode satu foto);
+        # --prefer-clean membalik: skripsi-clean dulu (model dimuat
+        # sekali in-process — paling efisien untuk batch besar).
+        if prefer_clean:
+            if clean_root and clean_weights_exist(model_key, clean_root):
+                try:
+                    _load_clean()
+                except Exception as exc:  # noqa: BLE001
+                    self.load_error = f"skripsi-clean gagal: {exc}"
+            if self.via is None and sr_engine_dir:
+                _use_ui()
+        else:
+            if sr_engine_dir:
+                _use_ui()
+            if self.via is None and clean_root:
+                try:
+                    _load_clean()
+                except Exception as exc:  # noqa: BLE001
+                    self.load_error = (f"skripsi-clean gagal: {exc}")
+        if self.via is None and not self.load_error:
+            self.load_error = "tidak ada jalur SR (UI + skripsi-clean)"
+
+    def upscale_photos(self, photo_crops):
+        """Upscale crop dari banyak foto sekaligus.
+
+        photo_crops: list [(photo_id, {lid: gray}), ...].
+        Kembalikan {photo_id: (dict lid->gray x4 atau None, info)}.
+        """
+        out = {}
+        if self.via is None:
+            for pid, _c in photo_crops:
+                out[pid] = (None, self.load_error or "tidak ada jalur SR")
+            return out
+        if self.via == "skripsi-clean":
+            from src import sr  # noqa: PLC0415
+            name, tier = CLEAN_TIERS[self.model_key]
+            for pid, crops_gray in photo_crops:
+                crops_bgr = {lid: cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)
+                             for lid, g in crops_gray.items()}
+                res = {}
+                errors = []
+                for lid, bgr in crops_bgr.items():
+                    try:
+                        res[lid] = sr.upscale(bgr, name, SR_SCALE,
+                                              tier=tier, net=self.net,
+                                              dev=self.dev)
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(f"{lid}: {exc}")
+                if not res:
+                    out[pid] = (None, "skripsi-clean: semua crop gagal: "
+                                + "; ".join(errors))
+                    continue
+                gray_out = {lid: cv2.cvtColor(b, cv2.COLOR_BGR2GRAY)
+                            for lid, b in res.items()}
+                out[pid] = (gray_out, "skripsi-clean")
+            return out
+        # UI engine: gabung crop beberapa foto per panggilan.
+        for i in range(0, len(photo_crops), self.batch_size):
+            chunk = photo_crops[i:i + self.batch_size]
+            combined = {}
+            for pid, crops_gray in chunk:
+                for lid, g in crops_gray.items():
+                    combined[f"{pid}__{lid}"] = cv2.cvtColor(
+                        g, cv2.COLOR_GRAY2BGR)
+            try:
+                out_bgr = run_ui_model(self.model_key, combined,
+                                       self.work_dir, self.sr_engine_dir,
+                                       self.timeout)
+            except Exception as exc:  # noqa: BLE001
+                for pid, _c in chunk:
+                    out[pid] = (None, f"UI gagal: {exc}")
+                continue
+            for pid, _c in chunk:
+                gray_out = {}
+                for lid in LIDS:
+                    key = f"{pid}__{lid}"
+                    if key in out_bgr:
+                        gray_out[lid] = cv2.cvtColor(
+                            out_bgr[key], cv2.COLOR_BGR2GRAY)
+                if not gray_out:
+                    out[pid] = (None, "UI: tidak ada crop kembali")
+                else:
+                    out[pid] = (gray_out, "UI")
+        return out
+
+
 # ---------------------------------------------------------------------------
 # Ukur + ringkas
 # ---------------------------------------------------------------------------
@@ -1271,6 +1404,218 @@ def append_skip_row(csv_path, photo_file, model, reason, seconds=0.0,
 
 
 # ---------------------------------------------------------------------------
+# MODE BATCH — banyak foto, bobot dimuat SEKALI
+# ---------------------------------------------------------------------------
+def _collect_batch_photos(args):
+    """Daftar path foto untuk mode batch. Kembalikan list path (urut)."""
+    photos = []
+    if args.list:
+        base = args.photo_dir or os.path.dirname(
+            os.path.abspath(args.list)) or os.getcwd()
+        with open(args.list, encoding="utf-8") as fh:
+            for line in fh:
+                name = line.strip()
+                if not name or name.startswith("#"):
+                    continue
+                p = name if os.path.isabs(name) else os.path.join(base, name)
+                photos.append(p)
+    if args.input_dir:
+        exts = (".png", ".jpg", ".jpeg")
+        for name in sorted(os.listdir(args.input_dir)):
+            if name.lower().endswith(exts):
+                photos.append(os.path.join(args.input_dir, name))
+    return photos
+
+
+def _done_in_csv(out_csv):
+    """(photo_file, model) yang sudah selesai + lolos RAW per foto.
+    Dipakai --resume. Kembalikan (done_set, lolos_raw_dict)."""
+    done = set()
+    lolos_raw = {}
+    if not out_csv or not os.path.isfile(out_csv):
+        return done, lolos_raw
+    try:
+        with open(out_csv, newline="", encoding="utf-8") as fh:
+            for row in csv.DictReader(fh):
+                if row.get("hole_id") != "RINGKASAN":
+                    continue
+                pf = row.get("photo_file", "")
+                m = row.get("model", "")
+                if not pf or not m:
+                    continue
+                done.add((pf, m))
+                if m == "raw":
+                    try:
+                        lolos_raw[pf] = int(row.get("lolos") or 0)
+                    except ValueError:
+                        pass
+    except Exception:
+        return set(), {}
+    return done, lolos_raw
+
+
+def run_batch(args, _alarm):
+    """Mode batch: proses banyak foto dalam SATU proses; bobot SR
+    dimuat sekali (SRSession), bukan sekali per foto."""
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    model = "realesrgan" if args.model == "real-esrgan" else args.model
+    wanted = MODELS_ALL if model == "all" else [model]
+    # Batch selalu menyertakan RAW sebagai pembanding (cepat, ~1 dtk/
+    # foto) — tanpa RAW, kolom delta_lolos SR kosong dan tidak bisa
+    # dibandingkan dengan baseline di CSV yang sama.
+    if "raw" not in wanted:
+        wanted = ["raw"] + wanted
+    photos = _collect_batch_photos(args)
+    if not photos:
+        print("Tidak ada foto: periksa --input-dir / --list / --photo-dir.")
+        return 2
+    out_csv = args.output
+    if not out_csv:
+        tag = os.path.splitext(os.path.basename(
+            args.list or args.input_dir or "batch"))[0]
+        out_csv = os.path.join(os.getcwd(), f"hasil_{model}_{tag}.csv")
+    done, lolos_raw_csv = _done_in_csv(out_csv) if args.resume else (set(), {})
+    if args.resume and done:
+        print(f"--resume: {len(done)} baris foto-model sudah ada di CSV, "
+              "dilewati.")
+    print(f"BATCH: {len(photos)} foto, model={wanted}, output={out_csv}")
+    print("Cek GPU/CPU/RAM di awal (Eril: 'check gpu juga').")
+    print_resource_check()
+    repo_root, sr_engine_dir = locate_ui_engine(script_dir, args.sr_root)
+    clean_root = locate_clean_root(script_dir, args.clean_root)
+    work_dir = args.sr_work_dir or default_work_dir(repo_root, script_dir)
+    print(f"UI engine: {sr_engine_dir or 'TIDAK DITEMUKAN'}")
+    print(f"skripsi-clean: {clean_root or 'TIDAK DITEMUKAN'}")
+    print(f"folder kerja SR: {work_dir}")
+
+    # Sesi SR per model (bobot dimuat sekali di sini, dipakai ulang).
+    sessions = {}
+    for m in wanted:
+        if m in ("raw", "bicubic"):
+            continue
+        sessions[m] = SRSession(
+            m, work_dir, sr_engine_dir, clean_root, args.timeout,
+            args.offline, batch_size=args.batch_size,
+            prefer_clean=args.prefer_clean)
+        s = sessions[m]
+        print(f"model {m}: jalur {s.via or 'TIDAK ADA'}"
+              + (f" (batch {s.batch_size} foto/panggilan)"
+                 if s.via == "UI" else "")
+              + (f" — {s.load_error}" if s.via is None else ""))
+
+    t0 = time.time()
+    n_ok = n_fail = n_skip = 0
+    lolos_raw = dict(lolos_raw_csv)
+    # Tahap 1: deteksi + crop foto yang masih butuh proses (cepat,
+    # tanpa model). Foto yang semua modelnya sudah ada di CSV dilewati.
+    staged = []  # (photo_path, photo_file, mmpp, crops, need)
+    for i, photo_path in enumerate(photos, 1):
+        photo_file = os.path.basename(photo_path)
+        need = [m for m in wanted if (photo_file, m) not in done]
+        if not need:
+            n_skip += 1
+            continue
+        img = cv2.imread(photo_path)
+        if img is None:
+            print(f"[{i}/{len(photos)}] {photo_file}: GAGAL baca — dilewati")
+            n_fail += 1
+            continue
+        h, w = img.shape[:2]
+        if args.mm_px is not None:
+            mmpp = args.mm_px / (w / 3840.0)
+        else:
+            mmpp = MMPP_W_PLAT_4K / (w / 3840.0)
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        try:
+            holes, orient, det_info = detect_and_match(img)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[{i}/{len(photos)}] {photo_file}: deteksi gagal "
+                  f"({exc}) — dilewati")
+            n_fail += 1
+            continue
+        crops = extract_crops(gray, holes)
+        if len(crops) != 11:
+            print(f"[{i}/{len(photos)}] {photo_file}: crop tidak lengkap "
+                  f"({len(crops)}/11) — dilewati")
+            n_fail += 1
+            continue
+        staged.append((photo_path, photo_file, mmpp, crops, need))
+    if not staged:
+        print("Tidak ada foto yang perlu diproses "
+              "(semua sudah ada di CSV atau gagal deteksi).")
+        return 0
+    print(f"Deteksi OK: {len(staged)} foto perlu diproses "
+          f"(skip {n_skip}, gagal: {len(photos) - len(staged) - n_skip})")
+
+    # Tahap 2: ukur RAW + Bicubic (cepat), dan siapkan crop SR.
+    sr_crops = {m: [] for m in sessions}  # model -> [(photo_file, crops)]
+    for photo_path, photo_file, mmpp, crops, need in staged:
+        t_p = time.time()
+        if "raw" in need:
+            measured, metrics = measure_crops(crops, 1.0, mmpp)
+            summ = summarize(measured)
+            lolos_raw[photo_file] = summ["lolos"]
+            res_raw = resource_snapshot()
+            append_csv(out_csv, photo_file, "raw", 1, measured, summ,
+                       None, round(time.time() - t_p, 1), res=res_raw,
+                       metrics=metrics)
+        if "bicubic" in need:
+            up = {lid: cv2.resize(g, None, fx=SR_SCALE, fy=SR_SCALE,
+                                  interpolation=cv2.INTER_CUBIC)
+                  for lid, g in crops.items()}
+            measured_b, metrics_b = measure_crops(up, float(SR_SCALE), mmpp)
+            summ_b = summarize(measured_b)
+            append_csv(out_csv, photo_file, "bicubic", SR_SCALE,
+                       measured_b, summ_b, lolos_raw.get(photo_file),
+                       round(time.time() - t_p, 1),
+                       res=resource_snapshot(), metrics=metrics_b)
+        for m in sessions:
+            if m in need:
+                sr_crops[m].append((photo_file, crops))
+    # Tahap 3: SR per model (bobot sudah dimuat sekali di SRSession).
+    for m, sess in sessions.items():
+        if not sr_crops[m]:
+            continue
+        if sess.via is None:
+            print(f"[{m}] dilewati: {sess.load_error}")
+            for photo_file, _c in sr_crops[m]:
+                append_skip_row(out_csv, photo_file, m, sess.load_error,
+                                0.0, res=resource_snapshot())
+                n_skip += 1
+            continue
+        print(f"[{m}] upscale {len(sr_crops[m])} foto via {sess.via} ...")
+        up_map = sess.upscale_photos(sr_crops[m])
+        mmpp_by_file = {pf: mm for _p, pf, mm, _c, _n in staged}
+        for photo_file, crops in sr_crops[m]:
+            t_p = time.time()
+            mmpp = mmpp_by_file[photo_file]
+            up_gray, info = up_map.get(photo_file, (None, "?"))
+            if up_gray is None:
+                print(f"  {photo_file}: {m} gagal ({info})")
+                append_skip_row(out_csv, photo_file, m, info,
+                                round(time.time() - t_p, 1),
+                                res=resource_snapshot())
+                n_fail += 1
+                continue
+            measured, metrics = measure_crops(up_gray, float(SR_SCALE), mmpp)
+            summ = summarize(measured)
+            append_csv(out_csv, photo_file, m, SR_SCALE, measured, summ,
+                       lolos_raw.get(photo_file),
+                       round(time.time() - t_p, 1),
+                       res=resource_snapshot(), metrics=metrics)
+            n_ok += 1
+    dt = time.time() - t0
+    print(f"\n===== BATCH SELESAI — {len(staged)} foto, "
+          f"{dt / 60:.1f} menit ({dt / max(1, len(staged)):.1f} dtk/foto) =====")
+    print(f"SR berhasil: {n_ok} foto-model, gagal: {n_fail}, "
+          f"skip: {n_skip}")
+    print(f"CSV: {out_csv}")
+    _alarm("Batch SR selesai",
+           f"{len(staged)} foto, {dt / 60:.1f} menit. CSV: {out_csv}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # MAIN
 # ---------------------------------------------------------------------------
 def main():
@@ -1286,12 +1631,39 @@ def main():
                "  python ukur_satu_with_model.py --input foto.png --output hasil.csv\n"
                "  python ukur_satu_with_model.py --input foto.png --offline\n"
                "     (tanpa unduh: SR hanya bila bobot sudah ada di laptop)\n"
-               "Loop 113 foto 9/11 (Windows cmd):\n"
-               "  for /f %f in (foto_9per11.txt) do python "
-               "ukur_satu_with_model.py --input D:\\captures\\%f "
-               "--output hasil_9per11.csv")
-    ap.add_argument("--input", required=True,
-                    help="path foto (png/jpg, 4K/2K/1080/720)")
+               "Mode BATCH — bobot dimuat SEKALI untuk semua foto "
+               "(jangan pakai loop `for` per foto, itu memuat ulang "
+               "bobot tiap foto):\n"
+               "  python ukur_satu_with_model.py --input-dir D:\\captures "
+               "--model edsr --output hasil_edsr_7000.csv "
+               "--mm-px 0.11592 --alarm\n"
+               "  python ukur_satu_with_model.py --list foto_11per11.txt "
+               "--photo-dir D:\\captures --model edsr "
+               "--output hasil_edsr_11per11.csv --mm-px 0.11592\n"
+               "  (tambah --resume untuk lanjut dari CSV yang sudah ada; "
+               "--batch-size N = foto per panggilan engine, default 10)")
+    ap.add_argument("--input", default=None,
+                    help="path foto (png/jpg, 4K/2K/1080/720) — mode satu foto")
+    ap.add_argument("--input-dir", default=None,
+                    help="folder foto (semua *.png/*.jpg di dalamnya) — "
+                         "mode batch, bobot dimuat sekali")
+    ap.add_argument("--list", default=None,
+                    help="file daftar foto (satu nama file per baris) — "
+                         "mode batch; nama dicari di --photo-dir")
+    ap.add_argument("--photo-dir", default=None,
+                    help="folder foto untuk --list (default: folder file "
+                         "list, atau folder kerja)")
+    ap.add_argument("--batch-size", type=int, default=10,
+                    help="foto per panggilan engine UI (default 10; "
+                         "makin besar makin jarang muat bobot, tapi makin "
+                         "besar RAM — 10 foto ~330 MB hasil SR di RAM)")
+    ap.add_argument("--resume", action="store_true",
+                    help="lewati foto yang sudah ada di CSV output "
+                         "(photo_file + model) — lanjut run yang terputus")
+    ap.add_argument("--prefer-clean", action="store_true",
+                    help="di mode batch, pakai skripsi-clean dulu (model "
+                         "dimuat sekali in-process) bila bobotnya ada; "
+                         "default: UI engine dulu seperti mode satu foto")
     ap.add_argument("--model", default="all",
                     choices=["raw", "bicubic", "edsr", "hat", "realesrgan",
                              "real-esrgan", "all"],
@@ -1330,6 +1702,17 @@ def main():
     def _alarm(title, msg):
         if args.alarm and send_alarm is not None:
             send_alarm(title, msg)
+
+    # --- mode batch: bobot dimuat sekali untuk semua foto ---
+    if args.input_dir or args.list:
+        return run_batch(args, _alarm)
+    if not args.input:
+        print("Pilih satu: --input <foto> (satu foto) atau --input-dir "
+              "<folder> / --list <daftar.txt> (batch).")
+        print("Contoh batch: python ukur_satu_with_model.py --input-dir "
+              "D:\\captures --model edsr --output hasil_edsr_7000.csv "
+              "--mm-px 0.11592 --alarm")
+        return 2
 
     model = "realesrgan" if args.model == "real-esrgan" else args.model
     wanted = MODELS_ALL if model == "all" else [model]
