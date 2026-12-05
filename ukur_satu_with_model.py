@@ -102,7 +102,21 @@ CSV_COLUMNS = ["photo_file", "model", "scale", "hole_id", "d_mm", "gt_mm",
                "lolos_raw", "delta_lolos", "status", "seconds", "catatan",
                "gpu_name", "gpu_mem_used_MB", "gpu_mem_total_MB",
                "gpu_util_pct", "cpu_pct", "ram_used_MB", "ram_total_MB",
-               "proc_rss_MB"]
+               "proc_rss_MB",
+               # Metrik citra per lubang (sama seperti CSV sweep v2
+               # measure_eda.py, dihitung PADA gambar yang diukur —
+               # untuk model SR berarti pada gambar hasil SR).
+               # px dilaporkan dalam px gambar ASLI (dibagi scale).
+               "gray_crop", "plateau", "dark_level", "edge_contrast",
+               "esf_width_px", "r50_px", "sat_frac", "d_px_detect",
+               "esf_shift_vs_gt_px", "esf_shift_vs_gt_mm",
+               # BARU (6 Des 2026): asimetri tepi — sebaran r50 antar
+               # 8 arah. L01 di posisi baru: spread 4,6-5,1 px
+               # (0,55-0,62 mm) vs lubang lain <1,8 px — tepi utara
+               # L01 tertarik ke dalam, MIC (inscribed circle) ikut
+               # mengecil. Metrik ini yang menjelaskan kenapa L01
+               # gagal sementara L06 (plateau drop mirip) lolos.
+               "r50_spread_px", "r50_spread_mm"]
 
 
 # ---------------------------------------------------------------------------
@@ -369,6 +383,137 @@ def measure_hole_mic(image, roi=None, scale=1.0):
     cx, cy, radius = result
     return {"center_x": float(rx + cx), "center_y": float(ry + cy),
             "radius_px": float(radius), "diameter_px": float(2.0 * radius)}
+
+
+# ---------------------------------------------------------------------------
+# Metrik citra per lubang — disalin dari measure_eda.py (radial_profile,
+# cross_radius, compute_image_metrics) + r50_spread (baru, 6 Des 2026).
+# Dihitung PADA crop yang diukur (untuk model SR = gambar hasil SR),
+# supaya CSV ini sama strukturnya dengan CSV sweep v2 dan efek model
+# kelihatan per lubang: apakah SR mengubah plateau/kontras/esf tepi,
+# dan apakah tepi jadi asimetris (r50_spread).
+# Semua metrik px dilaporkan dalam px gambar ASLI (dibagi scale).
+# ---------------------------------------------------------------------------
+def _radial_profile(img, cx, cy, r_max):
+    """Rata-rata gray pada lingkaran berjari-jari r, r = 0..r_max."""
+    h, w = img.shape
+    thetas = np.linspace(0, 2 * np.pi, 720, endpoint=False)
+    ct, st = np.cos(thetas), np.sin(thetas)
+    out = np.zeros(r_max + 1)
+    for r in range(r_max + 1):
+        xs = np.clip(np.round(cx + r * ct).astype(int), 0, w - 1)
+        ys = np.clip(np.round(cy + r * st).astype(int), 0, h - 1)
+        out[r] = img[ys, xs].mean()
+    return out
+
+
+def _cross_radius(rp, level):
+    """Jari-jari (sub-pixel) saat profil radial pertama kali melewati
+    `level`. NaN bila tidak pernah lewat."""
+    if len(rp) < 2 or not np.isfinite(level):
+        return float("nan")
+    for i in range(len(rp) - 1):
+        y0, y1 = rp[i], rp[i + 1]
+        if not (np.isfinite(y0) and np.isfinite(y1)):
+            continue
+        if (y0 - level) * (y1 - level) <= 0 and y0 != y1:
+            return float(i + (level - y0) / (y1 - y0))
+    return float("nan")
+
+
+def _r50_in_direction(gray, cx, cy, angle, r_est):
+    """r50 sepanjang satu arah (ray). Profil TURUN dengan r (lubang
+    terang di tengah, plat gelap di luar)."""
+    rs = np.arange(0.3 * r_est, 1.7 * r_est, 0.5)
+    vals = []
+    for r in rs:
+        x = int(round(cx + r * math.cos(angle)))
+        y = int(round(cy + r * math.sin(angle)))
+        if 0 <= y < gray.shape[0] and 0 <= x < gray.shape[1]:
+            vals.append(float(gray[y, x]))
+        else:
+            vals.append(float("nan"))
+    vals = np.array(vals)
+    if np.all(~np.isfinite(vals)):
+        return float("nan")
+    hi = np.nanmax(vals[: max(2, int(len(vals) * 0.3))])
+    lo = np.nanmin(vals[int(len(vals) * 0.7):])
+    if not np.isfinite(hi) or not np.isfinite(lo) or hi - lo < 5:
+        return float("nan")
+    try:
+        return float(np.interp(lo + 0.5 * (hi - lo), vals[::-1], rs[::-1]))
+    except Exception:
+        return float("nan")
+
+
+def hole_image_metrics(crop_gray, scale, gt_mm, mmpp):
+    """Metrik citra satu lubang dari crop-nya (gray). Kembalikan dict
+    dengan kunci-kunci CSV (px dalam px gambar ASLI). Kosong bila gagal
+    (pemanggil mengisi '' di CSV)."""
+    out = {}
+    try:
+        gray = crop_gray
+        h, w = gray.shape
+        mask = segment_hole_mask(gray, scale=float(scale))
+        if mask is None:
+            return out
+        r_otsu = math.sqrt(float(cv2.countNonZero(mask)) / math.pi)
+        if not np.isfinite(r_otsu) or r_otsu <= 0:
+            return out
+        mic = maximum_inscribed_circle(mask)
+        if mic is None:
+            ccx, ccy = w / 2.0, h / 2.0
+        else:
+            ccx, ccy, _r = mic
+        # --- metrik radial (sama seperti measure_eda.compute_image_metrics)
+        r_max = int(min(h, w) // 2) - 1
+        if r_max <= 5:
+            return out
+        rp = _radial_profile(gray, ccx, ccy, r_max)
+        inner = rp[:max(3, int(0.3 * r_otsu))]
+        outer_idx = int(1.3 * r_otsu) + 1
+        if outer_idx >= len(rp) - 2:
+            return out
+        outer = rp[outer_idx:]
+        plateau = float(np.median(inner))
+        dark = float(np.median(outer))
+        mid = (plateau + dark) / 2.0
+        r50 = _cross_radius(rp, mid)
+        r10 = _cross_radius(rp, dark + 0.1 * (plateau - dark))
+        r90 = _cross_radius(rp, dark + 0.9 * (plateau - dark))
+        width = (abs(r10 - r90) if np.isfinite(r10) and np.isfinite(r90)
+                 else float("nan"))
+        r_gt_px = (gt_mm / 2.0) / mmpp
+        shift_px = r50 - r_gt_px if np.isfinite(r50) else float("nan")
+        s = float(scale)
+        out["gray_crop"] = float(gray.mean())
+        out["plateau"] = plateau
+        out["dark_level"] = dark
+        out["edge_contrast"] = float(abs(plateau - dark))
+        out["esf_width_px"] = float(width / s) if np.isfinite(width) else ""
+        out["r50_px"] = float(r50 / s) if np.isfinite(r50) else ""
+        out["sat_frac"] = float((gray >= 250).mean())
+        out["d_px_detect"] = float(2.0 * r_otsu / s)
+        out["esf_shift_vs_gt_px"] = (float(shift_px / s)
+                                     if np.isfinite(shift_px) else "")
+        out["esf_shift_vs_gt_mm"] = (float(shift_px / s * mmpp)
+                                     if np.isfinite(shift_px) else "")
+        # --- r50_spread: asimetri tepi (8 arah). ---
+        angles = [math.radians(a) for a in
+                  (-90, -45, 0, 45, 90, 135, 180, -135)]
+        r50s = [_r50_in_direction(gray, ccx, ccy, a, r_otsu)
+                for a in angles]
+        arr = np.array([v for v in r50s if np.isfinite(v)])
+        if len(arr) >= 4:
+            spread = float(arr.max() - arr.min())
+            out["r50_spread_px"] = float(spread / s)
+            out["r50_spread_mm"] = float(spread / s * mmpp)
+        else:
+            out["r50_spread_px"] = ""
+            out["r50_spread_mm"] = ""
+    except Exception:
+        return {}
+    return out
 
 
 def _plate_from_binary(dark_binary, total_area, relaxed=False):
@@ -911,25 +1056,38 @@ def upscale_model(model_key, crops_gray, work_dir, sr_engine_dir,
 # Ukur + ringkas
 # ---------------------------------------------------------------------------
 def measure_crops(crops_gray, scale, mmpp):
-    """MIC tiap crop. Kembalikan {lid: (d_mm_atau_None, status)}.
-    mmpp_eff = mmpp / scale (d_px di gambar x4 dibagi 4)."""
+    """MIC tiap crop + metrik citra per lubang. Kembalikan
+    (measured, metrics): measured = {lid: (d_mm_atau_None, status)},
+    metrics = {lid: dict metrik citra (px asli)}. mmpp_eff = mmpp /
+    scale (d_px di gambar x4 dibagi 4)."""
     mmpp_eff = mmpp / float(scale)
     res = {}
+    metrics = {}
     for lid in LIDS:
         crop = crops_gray.get(lid)
         if crop is None:
             res[lid] = (None, "crop-hilang")
+            metrics[lid] = {}
             continue
         try:
             out = measure_hole_mic(crop, scale=float(scale))
         except Exception as exc:  # noqa: BLE001
             res[lid] = (None, f"mic-error: {exc}")
+            metrics[lid] = {}
             continue
         if "diameter_px" in out and math.isfinite(out["diameter_px"]):
             res[lid] = (float(out["diameter_px"]) * mmpp_eff, "ok")
         else:
             res[lid] = (None, f"mic-gagal: {out.get('error', '?')}")
-    return res
+        # Metrik citra (tidak fatal bila gagal — CSV diisi '').
+        try:
+            gray = (cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+                    if crop.ndim == 3 else crop)
+            metrics[lid] = hole_image_metrics(gray, float(scale),
+                                              GT_VMS[lid], mmpp)
+        except Exception:
+            metrics[lid] = {}
+    return res, metrics
 
 
 def summarize(measured):
@@ -994,11 +1152,36 @@ def print_model_table(photo_file, model, measured, summ, lolos_raw):
 # ---------------------------------------------------------------------------
 # CSV (append)
 # ---------------------------------------------------------------------------
+METRIC_KEYS = ["gray_crop", "plateau", "dark_level", "edge_contrast",
+               "esf_width_px", "r50_px", "sat_frac", "d_px_detect",
+               "esf_shift_vs_gt_px", "esf_shift_vs_gt_mm",
+               "r50_spread_px", "r50_spread_mm"]
+
+
+def _metric_row(metrics, lid):
+    """Dict kolom metrik untuk satu lubang ('' bila tidak ada)."""
+    m = (metrics or {}).get(lid, {}) or {}
+    row = {}
+    for k in METRIC_KEYS:
+        v = m.get(k, "")
+        if v == "" or v is None:
+            row[k] = ""
+        elif isinstance(v, float) and not math.isfinite(v):
+            row[k] = ""
+        elif isinstance(v, float):
+            row[k] = f"{v:.4f}"
+        else:
+            row[k] = v
+    return row
+
+
 def append_csv(csv_path, photo_file, model, scale, measured, summ,
-               lolos_raw, seconds, status="ok", catatan="", res=None):
+               lolos_raw, seconds, status="ok", catatan="", res=None,
+               metrics=None):
     """Tulis 11 baris detail + 1 baris ringkasan (append; header hanya
     bila file baru/kosong). Resource (CPU/GPU/RAM) dicatat di baris
-    RINGKASAN saja; baris per lubang dikosongkan."""
+    RINGKASAN saja; baris per lubang dikosongkan. Metrik citra per
+    lubang dicatat di baris per lubang."""
     need_header = (not os.path.isfile(csv_path)
                    or os.path.getsize(csv_path) == 0)
     delta = (summ["lolos"] - lolos_raw
@@ -1012,6 +1195,7 @@ def append_csv(csv_path, photo_file, model, scale, measured, summ,
         for lid in LIDS:
             d_mm, st = measured.get(lid, (None, "?"))
             gt = GT_VMS[lid]
+            mrow = _metric_row(metrics, lid)
             if d_mm is None:
                 w.writerow({"photo_file": photo_file, "model": model,
                             "scale": scale, "hole_id": lid, "d_mm": "",
@@ -1023,7 +1207,8 @@ def append_csv(csv_path, photo_file, model, scale, measured, summ,
                             "gpu_name": "", "gpu_mem_used_MB": "",
                             "gpu_mem_total_MB": "", "gpu_util_pct": "",
                             "cpu_pct": "", "ram_used_MB": "",
-                            "ram_total_MB": "", "proc_rss_MB": ""})
+                            "ram_total_MB": "", "proc_rss_MB": "",
+                            **mrow})
             else:
                 err = d_mm - gt
                 w.writerow({"photo_file": photo_file, "model": model,
@@ -1038,7 +1223,8 @@ def append_csv(csv_path, photo_file, model, scale, measured, summ,
                             "gpu_name": "", "gpu_mem_used_MB": "",
                             "gpu_mem_total_MB": "", "gpu_util_pct": "",
                             "cpu_pct": "", "ram_used_MB": "",
-                            "ram_total_MB": "", "proc_rss_MB": ""})
+                            "ram_total_MB": "", "proc_rss_MB": "",
+                            **mrow})
         w.writerow({"photo_file": photo_file, "model": model, "scale": scale,
                     "hole_id": "RINGKASAN", "d_mm": "", "gt_mm": "",
                     "err_mm": "", "pass": "",
@@ -1213,7 +1399,7 @@ def main():
             t_m = time.time()
             try:
                 if m == "raw":
-                    measured = measure_crops(crops, 1.0, mmpp)
+                    measured, metrics = measure_crops(crops, 1.0, mmpp)
                     summ = summarize(measured)
                     lolos_raw = summ["lolos"]
                     print_model_table(photo_file, m, measured, summ, None)
@@ -1221,7 +1407,7 @@ def main():
                     _print_res_line(m, res_m)
                     append_csv(out_csv, photo_file, m, 1, measured, summ,
                                None, round(time.time() - t_m, 1),
-                               res=res_m)
+                               res=res_m, metrics=metrics)
                     results[m] = (measured, summ)
                 elif m == "bicubic":
                     try:
@@ -1236,7 +1422,8 @@ def main():
                             out_csv, photo_file, m, f"bicubic gagal: {exc}",
                             round(time.time() - t_m, 1), res=res_m)
                         continue
-                    measured = measure_crops(up, float(SR_SCALE), mmpp)
+                    measured, metrics = measure_crops(up, float(SR_SCALE),
+                                                      mmpp)
                     summ = summarize(measured)
                     print_model_table(photo_file, m, measured, summ,
                                       lolos_raw)
@@ -1244,7 +1431,7 @@ def main():
                     _print_res_line(m, res_m)
                     append_csv(out_csv, photo_file, m, SR_SCALE, measured,
                                summ, lolos_raw, round(time.time() - t_m, 1),
-                               res=res_m)
+                               res=res_m, metrics=metrics)
                     results[m] = (measured, summ)
                 else:
                     up_gray, info = upscale_model(
@@ -1258,7 +1445,8 @@ def main():
                                         res=res_m)
                         continue
                     print(f"\n[{m.upper()} via {info}]")
-                    measured = measure_crops(up_gray, float(SR_SCALE), mmpp)
+                    measured, metrics = measure_crops(up_gray,
+                                                      float(SR_SCALE), mmpp)
                     summ = summarize(measured)
                     print_model_table(photo_file, m, measured, summ,
                                       lolos_raw)
@@ -1266,7 +1454,7 @@ def main():
                     _print_res_line(m, res_m)
                     append_csv(out_csv, photo_file, m, SR_SCALE, measured,
                                summ, lolos_raw, round(time.time() - t_m, 1),
-                               res=res_m)
+                               res=res_m, metrics=metrics)
                     results[m] = (measured, summ)
             except Exception as exc:  # noqa: BLE001
                 print(f"\n=== {m.upper()} GAGAL (tidak menghentikan run): "
