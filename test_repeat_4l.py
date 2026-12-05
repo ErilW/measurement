@@ -1,26 +1,26 @@
-"""Tes repeatability best setting di 4L — exposure FIXED, repeats 5, best only.
+"""Tes repeatability setting yang DIKUNCI di 4L — exposure + PWM + focus FIXED.
 
-Eril: cuma mau tes exposure fixed, repeats 5, di best setting-nya saja.
-5 combo terbaik dari 28 foto 11/11 sweep 2 (10L). Di 4L, exposure + PWM
-diambil dari combo itu (FIXED, tidak di-sweep), focus DICARI LAGI per
-combo (peak-find 3 level di sekitar focus-center, karena tinggi beda),
-lalu 5 foto diulang di focus yang ketemu itu.
-
-Combo default (dari 28 foto 11/11 sweep 2, diurutkan dari yang paling
-banyak fotonya):
-  (-2, 16)    9 foto 11/11, satu-satunya yang r1+r2 dua-duanya 11/11
-  (-6, 255)   3 foto 11/11 (combo gelap+terang)
-  (-4, 64)    4 foto 11/11
-  (-5, 128)   2 foto 11/11 (foto terbaik 3834 ada di sini)
-  (-3, 32)    3 foto 11/11
-Sat 0, contrast 33, resolusi 4K. mm/px TIDAK dipakai di sini (cuma motret);
-waktu ngukur nanti pakai: python measure_eda.py D:/repeat_4l --mm-px 0.09083
+Eril: kunci satu setting (yang benar-benar 11/11, atau yang paling dekat)
+dan tes repeatability langsung lewat kamera. Dua setting terbaik sweep v3
+4L (tidak ada yang 11/11 — yang terbaik cuma 10/11 dan 28/33):
+  (-3, 32, 492)   agregat terbaik: 28/33, MAE 0,098 (3 foto)
+  (-3, 16, 504)   foto tunggal terbaik: 10/11, MAE 0,094 (1 foto)
+Focus DIKUNCI (tidak di-peak-find) karena nilai ini SUDAH dari sweep 4L.
+Kalau combo tidak diberi focus (cuma exposure,PWM), focus dicari lagi
+(peak-find 3 level di sekitar --focus-center) seperti sebelumnya.
+Sat 0, contrast 33. Resolusi bisa dipilih (--resolution 4K/1080/720/2K,
+default 4K). mm/px TIDAK dipakai di sini (cuma motret); waktu ngukur
+nanti pakai: python measure_eda.py D:/repeat_4l --mm-px 0.09083
+(atau --mm-px sesuai resolusi bila ukur per resolusi — measure_eda
+men-scale otomatis dari nilai 4K).
 
 Pakai:
   python test_repeat_4l.py --dry-run
-  python test_repeat_4l.py                       (5 combo x 5 ulang = 25 foto)
+  python test_repeat_4l.py                       (2 setting x 5 ulang = 10 foto)
   python test_repeat_4l.py --repeats 3 --photo-dir D:/repeat_4l
-  python test_repeat_4l.py --combos "-2,16;-6,255"  (cuma 2 combo)
+  python test_repeat_4l.py --combos "-3,32,492"  (cuma 1 setting)
+  python test_repeat_4l.py --combos "-2,16"      (tanpa focus -> peak-find)
+  python test_repeat_4l.py --resolution 720      (uji di 720p)
   python test_repeat_4l.py --no-arduino          (tanpa kontrol lampu)
 """
 import argparse
@@ -31,21 +31,26 @@ import time
 import cv2
 
 CAMERA_INDEX = 0
-FRAME_WIDTH = 3840
-FRAME_HEIGHT = 2160
 ARDUINO_PORT = "COM6"
 ARDUINO_BAUD = 9600
 ARDUINO_SETTLE_SECONDS = 0.5
 DISCARD_FRAMES = 5
 SETTLE_SECONDS = 0.3
 
+RESOLUTIONS = {
+    "4K": (3840, 2160),
+    "2K": (2560, 1440),
+    "1080": (1920, 1080),
+    "720": (1280, 720),
+}
 FOCUS_4L = 488
 FOCUS_MIN = 0
 FOCUS_MAX = 1000
 FOCUS_WINDOW = 100
 SAT = 0
 CONTRAST = 33
-DEFAULT_COMBOS = [(-2, 16), (-6, 255), (-4, 64), (-5, 128), (-3, 32)]
+# Dua setting terbaik sweep v3 4L (focus dikunci, sudah nilai 4L).
+DEFAULT_COMBOS = [(-3, 32, 492), (-3, 16, 504)]
 
 
 class ArduinoError(Exception):
@@ -142,10 +147,6 @@ def sharpness(frame):
 
 def find_focus(cam, center, window, preview_width=1280):
     """Cari focus paling tajam di sekitar center (3 level: 50 -> 10 -> 2).
-
-    Level 1: center +- window langkah 50. Level 2: +-50 langkah 10.
-    Level 3: +-10 langkah 2. Sharpness diukur di frame yang di-resize
-    ke preview (perbandingan relatif, yang dicari TERTINGGI).
     Kembalikan (focus, sharp) terbaik, atau (None, None) bila gagal."""
     cache = {}
 
@@ -203,30 +204,43 @@ def find_focus(cam, center, window, preview_width=1280):
 
 
 def parse_combos(text):
+    """'exposure,PWM[,focus];...' -> list (exposure, pwm, focus|None).
+    Focus yang diberi = DIKUNCI (tidak peak-find). Tanpa focus = peak-find."""
     out = []
     for part in text.split(";"):
         part = part.strip()
         if not part:
             continue
-        e, p = part.split(",")
-        out.append((int(e.strip()), int(p.strip())))
+        vals = [v.strip() for v in part.split(",")]
+        if len(vals) == 2:
+            out.append((int(vals[0]), int(vals[1]), None))
+        elif len(vals) == 3:
+            out.append((int(vals[0]), int(vals[1]), int(vals[2])))
+        else:
+            raise ValueError("combo harus 'exposure,PWM' atau "
+                             "'exposure,PWM,focus': %r" % part)
     return out
 
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Tes repeatability best setting di 4L (exposure fixed).")
+        description="Tes repeatability setting yang DIKUNCI di 4L.")
     ap.add_argument("--photo-dir", default="D:/repeat_4l",
                     help="folder output foto (default D:/repeat_4l)")
     ap.add_argument("--repeats", type=int, default=5,
-                    help="berapa foto per combo (default 5)")
+                    help="berapa foto per setting (default 5)")
+    ap.add_argument("--resolution", default="4K",
+                    choices=list(RESOLUTIONS),
+                    help="resolusi foto (default 4K)")
     ap.add_argument("--focus-center", type=int, default=FOCUS_4L,
-                    help="pusat pencarian focus (default 488, dari autofocus 4L)")
+                    help="pusat pencarian focus bila combo tanpa focus "
+                         "(default 488)")
     ap.add_argument("--focus-window", type=int, default=FOCUS_WINDOW,
                     help="jendela pencarian focus di sekitar center (default +-100)")
     ap.add_argument("--combos", default=None,
-                    help="daftar combo exposure,PWM dipisah ';', misal "
-                         "\"-2,16;-6,255\" (default 5 combo terbaik 10L)")
+                    help="daftar combo 'exposure,PWM[,focus]' dipisah ';', "
+                         "misal \"-3,32,492;-3,16,504\" (default 2 setting "
+                         "terbaik sweep v3 4L, focus dikunci)")
     ap.add_argument("--arduino-port", default=ARDUINO_PORT)
     ap.add_argument("--no-arduino", action="store_true",
                     help="tanpa kontrol lampu (PWM tidak diubah)")
@@ -234,18 +248,21 @@ def main():
                     help="tampilkan rencana saja, tanpa menyentuh kamera")
     args = ap.parse_args()
 
-    combos = parse_combos(args.combos) if args.combos else list(DEFAULT_COMBOS)
+    try:
+        combos = parse_combos(args.combos) if args.combos else list(DEFAULT_COMBOS)
+    except ValueError as exc:
+        print("ERROR: %s" % exc)
+        return 1
+    width, height = RESOLUTIONS[args.resolution]
     total = len(combos) * args.repeats
-    print("REPEATABILITY 4L — exposure FIXED, best setting only")
-    print("  combo (exposure, PWM) : %s" % (combos,))
-    print("  focus                 : dicari lagi per combo (peak-find 50->10->2")
-    print("                          di sekitar %d +-%d, karena tinggi beda)"
-          % (args.focus_center, args.focus_window))
-    print("  sat %d, contrast %d, resolusi 4K" % (SAT, CONTRAST))
-    print("  ulangan per combo     : %d" % args.repeats)
-    print("  total foto            : %d" % total)
-    print("  output                : %s" % args.photo_dir)
-    print("  Arduino               : %s"
+    print("REPEATABILITY 4L — setting DIKUNCI (focus fixed, bukan peak-find)")
+    print("  setting (exposure, PWM, focus): %s" % (combos,))
+    print("  resolusi            : %s (%dx%d)" % (args.resolution, width, height))
+    print("  sat %d, contrast %d" % (SAT, CONTRAST))
+    print("  ulangan per setting : %d" % args.repeats)
+    print("  total foto          : %d" % total)
+    print("  output              : %s" % args.photo_dir)
+    print("  Arduino             : %s"
           % ("TIDAK ADA (--no-arduino)" if args.no_arduino
              else "%s baud %d" % (args.arduino_port, ARDUINO_BAUD)))
     if args.dry_run:
@@ -275,9 +292,10 @@ def main():
         if arduino is not None:
             arduino.close()
         return 1
-    ok, w, h = set_camera_resolution(cam, FRAME_WIDTH, FRAME_HEIGHT)
+    ok, w, h = set_camera_resolution(cam, width, height)
     if not ok:
-        print("ERROR: kamera menolak resolusi 4K (%dx%d). Berhenti." % (w, h))
+        print("ERROR: kamera menolak resolusi %s (%dx%d). Berhenti."
+              % (args.resolution, w, h))
         cam.release()
         if arduino is not None:
             arduino.close()
@@ -286,7 +304,7 @@ def main():
     n_ok = 0
     n_hitam = 0
     try:
-        for (exposure, pwm) in combos:
+        for (exposure, pwm, focus_locked) in combos:
             if arduino is not None:
                 arduino.set_pwm(pwm)
             try:
@@ -296,15 +314,19 @@ def main():
             except Exception:
                 pass
             time.sleep(SETTLE_SECONDS)
-            # Focus dicari lagi (tinggi beda dari 10L).
-            best_f, best_s = find_focus(cam, args.focus_center,
-                                        args.focus_window)
-            if best_f is None:
-                print("  e%d b%d: FOCUS GAGAL dicari — lewati combo ini"
-                      % (exposure, pwm), flush=True)
-                continue
-            print("  e%d b%d: focus ketemu %d (sharp %.0f)"
-                  % (exposure, pwm, best_f, best_s), flush=True)
+            if focus_locked is not None:
+                best_f = focus_locked
+                print("  e%d b%d: focus DIKUNCI %d (dari sweep v3 4L)"
+                      % (exposure, pwm, best_f), flush=True)
+            else:
+                best_f, best_s = find_focus(cam, args.focus_center,
+                                            args.focus_window)
+                if best_f is None:
+                    print("  e%d b%d: FOCUS GAGAL dicari — lewati setting ini"
+                          % (exposure, pwm), flush=True)
+                    continue
+                print("  e%d b%d: focus ketemu %d (sharp %.0f, peak-find)"
+                      % (exposure, pwm, best_f, best_s), flush=True)
             try:
                 cam.set(cv2.CAP_PROP_FOCUS, float(best_f))
             except Exception:
@@ -350,9 +372,6 @@ def main():
           % (n_ok, args.photo_dir, n_hitam))
     print("Langkah berikut (ukur):")
     print("  python measure_eda.py %s --mm-px 0.09083"
-          % args.photo_dir)
-    print("  atau per foto:")
-    print("  python ukur_satu_foto.py %s\\rep4l_e-2_b16_f488_r1.png --mm-px 0.09083"
           % args.photo_dir)
     return 0
 
