@@ -1000,9 +1000,14 @@ def empty_row(photo_file, settings, gray_frame, lid, resolution="",
     return row
 
 
-def process_photo(path, crops_dir=None):
+def process_photo(path, crops_dir=None, mmpp_wplat_4k=None,
+                  mmpp_bottom_4k=None):
     """Satu foto -> (rows, n_detected, error_note). Tidak pernah raise:
-    kegagalan apa pun menghasilkan 11 baris kosong + catatan errors."""
+    kegagalan apa pun menghasilkan 11 baris kosong + catatan errors.
+
+    mmpp_wplat_4k / mmpp_bottom_4k: override kalib acuan lebar 4K
+    (mis. 0.08162 untuk 4L, dari calib.py); bila None, pakai kalib 10L.
+    """
     photo_file = os.path.basename(path)
     settings = parse_filename(photo_file)
     try:
@@ -1020,8 +1025,12 @@ def process_photo(path, crops_dir=None):
         resolution = resolve_resolution(photo_file, w, h)
         width_px = int(w)
         scale = w / 3840.0
-        mmpp_wplat = MMPP_W_PLAT_4K * 3840.0 / w
-        mmpp_bottom = MMPP_BOTTOM_4K * 3840.0 / w
+        base_wplat = (mmpp_wplat_4k if mmpp_wplat_4k is not None
+                      else MMPP_W_PLAT_4K)
+        base_bottom = (mmpp_bottom_4k if mmpp_bottom_4k is not None
+                       else MMPP_BOTTOM_4K)
+        mmpp_wplat = base_wplat * 3840.0 / w
+        mmpp_bottom = base_bottom * 3840.0 / w
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         gray_frame = float(gray.mean())
         ref_centers = [(REF_CENTERS[l][0] * scale, REF_CENTERS[l][1] * scale)
@@ -1193,6 +1202,13 @@ def main(argv=None):
                     help="bunyi alarm Windows (toast + bunyi looping) saat "
                          "script selesai atau dibatalkan; matikan lewat "
                          "tombol di notifikasi")
+    ap.add_argument("--mm-px", type=float, default=None,
+                    help="mm/px kalibrasi w_plat (acuan lebar 4K) untuk "
+                         "semua foto, mis. 0.08162 untuk 4L (dari "
+                         "calib.py); default: 0.11592 (kalib 10L)")
+    ap.add_argument("--mm-px-bottom", type=float, default=None,
+                    help="mm/px kalibrasi bottom (acuan lebar 4K); "
+                         "default: 0.11607 (kalib 10L)")
     args = ap.parse_args(argv)
     def _alarm(title, msg):
         if args.alarm and send_alarm is not None:
@@ -1237,6 +1253,15 @@ def main(argv=None):
     if args.limit is not None:
         files = files[:args.limit]
     print(f"foto ditemukan: {len(files)} | output: {output}", flush=True)
+    base_wplat = args.mm_px if args.mm_px is not None else MMPP_W_PLAT_4K
+    base_bottom = (args.mm_px_bottom if args.mm_px_bottom is not None
+                   else MMPP_BOTTOM_4K)
+    print(f"mm/px w_plat (acuan 4K) = {base_wplat:.5f}"
+          + ("  (override --mm-px)" if args.mm_px is not None
+             else "  (default 10L)"), flush=True)
+    print(f"mm/px bottom (acuan 4K) = {base_bottom:.5f}"
+          + ("  (override --mm-px-bottom)" if args.mm_px_bottom is not None
+             else "  (default 10L)"), flush=True)
 
     total_rows = 0
     failed_photos = 0
@@ -1246,7 +1271,8 @@ def main(argv=None):
         f.flush()
         for idx, path in enumerate(files, start=1):
             try:
-                rows, n_detected, err = process_photo(path, crops_dir)
+                rows, n_detected, err = process_photo(
+                    path, crops_dir, args.mm_px, args.mm_px_bottom)
             except Exception as exc:  # noqa: BLE001 — jangan pernah mati
                 rows = [empty_row(os.path.basename(path),
                                   parse_filename(os.path.basename(path)),

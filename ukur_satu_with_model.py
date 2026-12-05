@@ -965,6 +965,11 @@ def main():
                     help="bunyi alarm Windows (toast + bunyi looping) saat "
                          "script selesai atau dibatalkan; matikan lewat "
                          "tombol di notifikasi")
+    ap.add_argument("--mm-px", type=float, default=None,
+                    help="mm/px kalibrasi w_plat (acuan lebar 4K) untuk "
+                         "foto ini, mis. 0.08162 untuk 4L (dari calib.py); "
+                         "default: otomatis dari lebar gambar dengan "
+                         "kalib 10L 0.11592")
     args = ap.parse_args()
     def _alarm(title, msg):
         if args.alarm and send_alarm is not None:
@@ -986,10 +991,14 @@ def main():
         _alarm("Ukur foto dibatalkan", "Gagal baca foto.")
         return 2
     h, w = img.shape[:2]
-    mmpp = MMPP_W_PLAT_4K / (w / 3840.0)
+    if args.mm_px is not None:
+        mmpp = args.mm_px / (w / 3840.0)
+    else:
+        mmpp = MMPP_W_PLAT_4K / (w / 3840.0)
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     print(f"foto {photo_file} {w}x{h}  gray mean {gray.mean():.1f}  "
-          f"mm/px w_plat {mmpp:.5f}")
+          f"mm/px w_plat {mmpp:.5f}"
+          + ("  (override --mm-px)" if args.mm_px is not None else ""))
 
     # Lokasi kode SR.
     repo_root, sr_engine_dir = locate_ui_engine(script_dir, args.sr_root)

@@ -1002,17 +1002,21 @@ MMPP_W_PLAT_4K = 0.11591877043247223  # kalib dengan plat, 10L, 4K
 MMPP_BOTTOM_4K = 0.11607089638710022  # kalib bawah, 10L, 4K
 
 
-def measure_one_photo(path):
+def measure_one_photo(path, mm_px=None):
+    """Ukur satu foto. mm_px: override mm/px w_plat acuan lebar 4K
+    (mis. 0.08162 untuk 4L, dari calib.py); bila None, pakai kalib 10L
+    0.11592 yang dikoreksi dari lebar foto."""
     img = cv2.imread(path)
     if img is None:
         print(f"GAGAL baca foto: {path}")
         return
     h, w = img.shape[:2]
     scale = w / 3840.0
-    mmpp = MMPP_W_PLAT_4K / scale
+    mmpp = (mm_px if mm_px is not None else MMPP_W_PLAT_4K) / scale
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     print(f"foto {w}x{h}  gray mean {gray.mean():.1f}  "
-          f"mm/px w_plat {mmpp:.5f} (skala {scale:.4f} dari 4K)")
+          f"mm/px w_plat {mmpp:.5f} (skala {scale:.4f} dari 4K)"
+          + ("  (override --mm-px)" if mm_px is not None else ""))
     ref_centers = [(REF_CENTERS[l][0] * scale, REF_CENTERS[l][1] * scale)
                    for l in LIDS]
     attempts = []
@@ -1096,8 +1100,13 @@ def main():
                     help="bunyi alarm Windows (toast + bunyi looping) saat "
                          "script selesai atau dibatalkan; matikan lewat "
                          "tombol di notifikasi")
+    ap.add_argument("--mm-px", type=float, default=None,
+                    help="mm/px kalibrasi w_plat (acuan lebar 4K) untuk "
+                         "foto ini, mis. 0.08162 untuk 4L (dari calib.py); "
+                         "default: otomatis dari lebar gambar dengan "
+                         "kalib 10L 0.11592")
     args = ap.parse_args()
-    hasil = measure_one_photo(args.photo)
+    hasil = measure_one_photo(args.photo, args.mm_px)
     if args.alarm and send_alarm is not None:
         if hasil is not None:
             _lolos, _bias = hasil
