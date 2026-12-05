@@ -82,8 +82,10 @@ MMPP_W_PLAT_4K = 0.11591877043247223  # kalib dengan plat, 10L, 4K
 CROP_FACTOR = 3.1
 SR_SCALE = 4
 MODELS_ALL = ["raw", "bicubic", "edsr", "hat", "realesrgan"]
-# Nama file bobot UI engine di dalam sr_work (dipakai --offline).
-UI_WEIGHT_FILES = {"edsr": "edsr_x4-4f62e9ef.pt",
+# Nama file bobot UI engine di dalam work dir (dipakai --offline).
+# EDSR: engine (edsr_script.py) menyimpan bobot sebagai EDSR_x4.pt
+# (unduhan SNU edsr_x4-4f62e9ef.pt diekstrak jadi EDSR_x4.pt).
+UI_WEIGHT_FILES = {"edsr": "EDSR_x4.pt",
                    "hat": "HAT_SRx4_ImageNet-pretrain.pth",
                    "realesrgan": "RealESRGAN_x4plus.pth"}
 # Tier skripsi-clean untuk fallback.
@@ -591,6 +593,28 @@ def locate_clean_root(script_dir, clean_root_arg):
     return None
 
 
+def default_work_dir(repo_root, script_dir):
+    """Folder kerja engine SR. Prioritas: cache app yang sudah ada
+    (core/models/sr_engine_work di bawah repo root) bila berisi bobot
+    atau repo resmi — supaya engine pakai ulang cache dan TIDAK
+    mengunduh lagi. Kalau cache itu tidak ada, pakai
+    <root-repo>/sr_work seperti sebelumnya."""
+    base = repo_root or script_dir
+    cand = os.path.join(base, "core", "models", "sr_engine_work")
+    if os.path.isdir(cand):
+        try:
+            names = os.listdir(cand)
+        except OSError:
+            names = []
+        has_weight = any(os.path.isfile(os.path.join(cand, f))
+                         for f in UI_WEIGHT_FILES.values())
+        has_repo = any(n.endswith("_repo") and
+                       os.path.isdir(os.path.join(cand, n)) for n in names)
+        if has_weight or has_repo:
+            return cand
+    return os.path.join(base, "sr_work")
+
+
 # ---------------------------------------------------------------------------
 # Jalankan satu model SR di thread daemon dengan timeout (supaya model
 # yang macet tidak menggantung seluruh run).
@@ -919,7 +943,8 @@ def main():
                          "tidak di root repo; default: folder script ini")
     ap.add_argument("--sr-work-dir", default=None,
                     help="folder kerja engine SR (cache repo+bobot; "
-                         "default: <root-repo>/sr_work)")
+                         "default: core/models/sr_engine_work bila ada, "
+                         "kalau tidak <root-repo>/sr_work)")
     ap.add_argument("--clean-root", default=None,
                     help="root skripsi-clean (fallback EDSR/HAT/Real-ESRGAN; "
                          "default: dicari otomatis)")
@@ -956,9 +981,7 @@ def main():
     # Lokasi kode SR.
     repo_root, sr_engine_dir = locate_ui_engine(script_dir, args.sr_root)
     clean_root = locate_clean_root(script_dir, args.clean_root)
-    work_dir = args.sr_work_dir or (os.path.join(repo_root, "sr_work")
-                                    if repo_root else
-                                    os.path.join(script_dir, "sr_work"))
+    work_dir = args.sr_work_dir or default_work_dir(repo_root, script_dir)
     print(f"UI engine: {sr_engine_dir or 'TIDAK DITEMUKAN'}")
     print(f"skripsi-clean: {clean_root or 'TIDAK DITEMUKAN'}")
     print(f"folder kerja SR: {work_dir}")
