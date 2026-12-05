@@ -42,11 +42,24 @@ Aturan pengukuran (mengikat):
     (paritas penuh; kolom method di CSV = "<sumber>-<fit>", mis. EDSR-MCC).
 
 Pemilihan subset (default sharpest-per-exposure): baca sweep_log.csv,
-kelompokkan per exposure, ambil foto TERTAJAM per exposure (kolom
-sharpness sweep_log.csv — metrik bebas-GT, Laplacian variance),
-DITAMBAH foto tengah (exposure paling dekat -6; seri: sharpness
-tertinggi, TIDAK PERNAH lolos/bias). Tanpa sweep log: fallback N foto
-pertama di folder foto.
+kelompokkan per (resolusi, exposure), ambil foto TERTAJAM per exposure
+PER RESOLUSI (kolom sharpness sweep_log.csv — metrik bebas-GT,
+Laplacian variance), DITAMBAH foto tengah per resolusi (exposure paling
+dekat -6; seri: sharpness tertinggi, TIDAK PERNAH lolos/bias). Tanpa
+sweep log: fallback N foto pertama di folder foto.
+Resolusi sumber (4K/2K/1080/720): tag di nama file "{n}_{RES}_f..." atau
+kolom `resolution` di sweep_log.csv; file/log tanpa tag/kolom = 4K.
+Brightness sumber (PWM 0-255, sweep v2): kolom `brightness` di
+sweep_log.csv atau tag _b{pwm} di nama file; tanpa keduanya = kosong
+(foto v1, lampu 24V penuh). Brightness diteruskan ke CSV output
+(kolom brightness) supaya EDSR bisa dibandingkan per level PWM.
+--limit adalah TOTAL di semua resolusi (bukan per resolusi); kandidat
+per resolusi di-interleave round-robin lalu dipotong di limit, supaya
+tiap resolusi kebagian jatah. --resolutions membatasi resolusi yang
+dipilih (mis. "2K,720"); default = semua resolusi yang ada di log.
+EDSR crop di-upscale 4x apa pun resolusi sumbernya; resolusi sumber
+dicatat per baris di CSV (kolom resolution). mm/px dihitung dari lebar
+foto aktual, jadi berlaku untuk semua resolusi.
 
 Semua output di bawah --output-dir; foto input TIDAK PERNAH ditulis/dihapus.
 Setiap foto dan setiap crop dibungkus try/except: gagal -> catat, lanjut.
@@ -56,6 +69,7 @@ Cara pakai (di laptop Windows, dari folder eda_sweep):
                                    # foto default + sweep log terbaru (lihat --help)
   python run_edsr_subset.py D:/captures --sweep-log D:/logs/sweep_log.csv
   python run_edsr_subset.py D:/captures --rule first-n --limit 3
+  python run_edsr_subset.py D:/captures --resolutions 2K,720 --limit 8
   python run_edsr_subset.py D:/captures --skip-edsr   # tes tanpa torch
 
 Butuh: python3, opencv-python (cv2), numpy. Torch hanya bila EDSR jalan.
@@ -66,6 +80,7 @@ import glob
 import itertools
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -89,7 +104,8 @@ REF_CENTERS = {"L01": (2117, 602), "L02": (1461, 617), "L03": (1736, 710),
                "L04": (1967, 755), "L05": (1704, 902), "L06": (2175, 958),
                "L07": (1473, 991), "L08": (1907, 1043), "L09": (1688, 1300),
                "L10": (1439, 1324), "L11": (2137, 1339)}
-CSV_COLUMNS = ["photo_file", "exposure", "focus", "saturation", "contrast",
+CSV_COLUMNS = ["photo_file", "resolution", "exposure", "focus", "saturation", "contrast",
+               "brightness",
                "hole_id", "gt_mm", "method", "d_mm", "err_mm", "pass",
                "edsr_path", "seconds"]
 IMG_EXTS = (".png", ".jpg", ".jpeg")
@@ -142,19 +158,23 @@ ALL_IN_EPILOG = """MODE ALL-IN (tanpa argumen):
 
   Yang dijalanin di mode all-in:
     - Subset foto default dari folder foto default (lihat daftar di bawah),
-      aturan sharpest-per-exposure: foto tertajam per exposure (kolom
-      sharpness sweep_log.csv, metrik bebas-GT) DITAMBAH foto tengah
-      (exposure paling dekat -6; seri: sharpness tertinggi, TIDAK PERNAH
-      lolos/bias), maksimal 12 foto (limit default).
+      aturan sharpest-per-exposure PER RESOLUSI: foto tertajam per
+      exposure di tiap resolusi (kolom sharpness sweep_log.csv, metrik
+      bebas-GT) DITAMBAH foto tengah per resolusi (exposure paling dekat
+      -6; seri: sharpness tertinggi, TIDAK PERNAH lolos/bias), maksimal
+      12 foto TOTAL di semua resolusi (limit default; --resolutions
+      membatasi resolusi yang dipilih, mis. --resolutions 2K,720).
     - Sweep log dicari otomatis bila --sweep-log tidak diberikan:
       (1) ./sweep_log.csv di cwd, (2) D:/logs/time_*/sweep_log.csv
       (terbaru), (3) .../new_test_logs/time_*/sweep_log.csv (terbaru).
       Bila tidak ketemu, fallback ke foto pertama (first-n) dan dicatat
       di log.
     - EDSR x4 (saja) per crop lubang via jalur UI (edsr_script.py) dengan
-      fallback ke EDSR baseline skripsi-clean bila UI gagal; lalu ukur
+      fallback ke EDSR baseline skripsi-clean bila UI gagal; upscale
+      tetap 4x apa pun resolusi sumber (4K/2K/1080/720); lalu ukur
       RAW + Bicubic + EDSR dengan varian fitting MIC/MCC/LS/AREA
-      (paritas penuh; GT VMS hanya untuk scoring).
+      (paritas penuh; GT VMS hanya untuk scoring). Resolusi sumber
+      dicatat per baris di edsr_measurements.csv (kolom resolution).
     - Output: edsr_measurements.csv + edsr_run_log.txt di folder output
       (default: <folder foto>/../edsr_subset). Bila kedua jalur EDSR
       (ui dan fallback) terpakai dalam satu run, keduanya dilaporkan
@@ -168,7 +188,7 @@ ALL_IN_EPILOG = """MODE ALL-IN (tanpa argumen):
   jelas (bukan traceback) — beri folder foto sebagai argumen.
   Semua nilai default di atas tetap bisa di-override: beri folder foto
   sebagai argumen, atau pakai --sweep-log / --rule / --limit /
-  --output-dir / --skip-edsr.
+  --resolutions / --output-dir / --skip-edsr.
 """
 
 
@@ -686,6 +706,75 @@ def match_hole_pattern(ref_centers, live_centers, ratio_tol=0.05):
 # ---------------------------------------------------------------------------
 # Pemilihan subset
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Resolusi sumber — tag di nama file "{n}_{RES}_f..." atau kolom `resolution`
+# di sweep_log.csv. File/log tanpa tag/kolom = 4K (sweep 4K lama). Tag
+# dikenali case-insensitive ("2k" -> "2K"); nilai lain ditolak --resolutions.
+# ---------------------------------------------------------------------------
+RESOLUTIONS = ["4K", "2K", "1080", "720"]
+_FNAME_RES_RE = re.compile(r"^\d+_(4K|2K|1080|720)_", re.IGNORECASE)
+
+
+def normalize_resolution(value):
+    """Normalisasi tag resolusi ke bentuk kanonik ("2k" -> "2K").
+
+    Kembalikan "4K"/"2K"/"1080"/"720", atau None bila tidak dikenali."""
+    if value is None:
+        return None
+    text = str(value).strip().upper()
+    return text if text in RESOLUTIONS else None
+
+
+def brightness_from_filename(fname):
+    """PWM lampu dari tag _b{pwm} di nama file v2
+    ("{n}_{RES}_f..._e-6_b128_r1.png" -> 128); tanpa tag = None
+    (foto v1, lampu 24V penuh tanpa kontrol PWM)."""
+    m = re.search(r"_b(\d+)_", os.path.basename(fname or ""))
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            return None
+    m = re.search(r"_b(\d+)\.", os.path.basename(fname or ""))
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            return None
+    return None
+
+
+def resolution_from_filename(fname):
+    """Tag resolusi dari nama file "{n}_{RES}_f..."; tanpa tag = "4K"."""
+    m = _FNAME_RES_RE.match(os.path.basename(fname or ""))
+    return normalize_resolution(m.group(1)) if m else "4K"
+
+
+def parse_resolutions_arg(value):
+    """Uraikan --resolutions ("2K,720,1080" / "2K", case-insensitive).
+
+    Kembalikan list kanonik urut RESOLUTIONS, atau None bila value kosong.
+    Raise ValueError bila ada tag yang tidak dikenal."""
+    if value is None or str(value).strip() == "":
+        return None
+    wanted, unknown = [], []
+    for part in str(value).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        norm = normalize_resolution(part)
+        if norm is None:
+            unknown.append(part)
+        elif norm not in wanted:
+            wanted.append(norm)
+    if unknown:
+        raise ValueError("resolusi tidak dikenal: %s (pilihan: %s)"
+                         % (", ".join(unknown), ", ".join(RESOLUTIONS)))
+    if not wanted:
+        return None
+    return [r for r in RESOLUTIONS if r in wanted]
+
+
 def _pick_col(fieldnames, *names):
     """Cari nama kolom pertama yang ada (toleran terhadap variasi nama)."""
     lower = { (f or "").strip().lower(): f for f in (fieldnames or []) }
@@ -708,13 +797,17 @@ def read_sweep_log(path):
     """Baca sweep_log.csv -> list dict per BARIS FOTO (satu baris per foto).
 
     Kolom yang dicari (nama boleh bervariasi): photo_file, exposure, focus,
-    saturation, contrast, sharpness. sharpness = Laplacian variance dari
-    sweep_capture.py — metrik ketajaman BEBAS-GT; kolom lolos/bias TIDAK
-    dibaca di sini (aturan mengikat 5 Des 2026: GT tidak boleh memengaruhi
-    pemilihan subset). Bila file tidak ada / tidak bisa dibaca / kolom
-    kuncinya hilang -> kembalikan None (pemanggil pakai fallback).
-    Kolom sharpness boleh hilang: nilainya jadi 0.0 (pemilihan tetap
-    jalan, seri diputus urutan file) dan dicatat di log pemanggil.
+    saturation, contrast, sharpness, resolution, brightness. sharpness =
+    Laplacian variance dari sweep_capture.py — metrik ketajaman BEBAS-GT;
+    kolom lolos/bias TIDAK dibaca di sini (aturan mengikat 5 Des 2026: GT
+    tidak boleh memengaruhi pemilihan subset). Bila file tidak ada / tidak
+    bisa dibaca / kolom kuncinya hilang -> kembalikan None (pemanggil pakai
+    fallback). Kolom sharpness boleh hilang: nilainya jadi 0.0 (pemilihan
+    tetap jalan, seri diputus urutan file) dan dicatat di log pemanggil.
+    Kolom resolution boleh hilang (log lama): resolusi diambil dari tag
+    nama file "{n}_{RES}_f...", file tanpa tag = "4K". Kolom brightness
+    boleh hilang (log v1): brightness diambil dari tag _b{pwm} di nama
+    file, tanpa tag = None (lampu 24V penuh).
     """
     if not path or not os.path.isfile(path):
         return None
@@ -731,6 +824,8 @@ def read_sweep_log(path):
             col_sat = _pick_col(reader.fieldnames, "saturation", "sat")
             col_con = _pick_col(reader.fieldnames, "contrast", "con")
             col_sharp = _pick_col(reader.fieldnames, "sharpness", "sharp")
+            col_res = _pick_col(reader.fieldnames, "resolution")
+            col_bri = _pick_col(reader.fieldnames, "brightness", "pwm")
             if col_photo is None or col_exp is None:
                 return None
             rows = []
@@ -741,25 +836,49 @@ def read_sweep_log(path):
                 exp = _to_float(row.get(col_exp))
                 if exp is None:
                     continue
+                # Resolusi: kolom `resolution` dulu; bila kolom tidak ada
+                # (log lama) atau nilainya tidak dikenal, pakai tag nama
+                # file; file tanpa tag = 4K.
+                res = normalize_resolution(row.get(col_res)) if col_res else None
+                if res is None:
+                    res = resolution_from_filename(photo)
+                # Brightness: kolom `brightness` dulu; bila kolom tidak
+                # ada (log v1) atau kosong, pakai tag _b{pwm} di nama
+                # file; tanpa tag = None (lampu 24V penuh).
+                bri = _to_float(row.get(col_bri)) if col_bri else None
+                if bri is None:
+                    bri = brightness_from_filename(photo)
+                elif float(bri).is_integer():
+                    bri = int(bri)
                 rows.append({
                     "photo_file": os.path.basename(photo),
+                    "resolution": res,
+                    "brightness": bri,
                     "exposure": exp,
                     "focus": _to_float(row.get(col_focus)) if col_focus else None,
                     "saturation": _to_float(row.get(col_sat)) if col_sat else None,
                     "contrast": _to_float(row.get(col_con)) if col_con else None,
                     "sharpness": _to_float(row.get(col_sharp), 0.0) if col_sharp else 0.0,
                     "has_sharpness": bool(col_sharp),
+                    "has_resolution": bool(col_res),
                 })
             return rows if rows else None
     except Exception:
         return None
 
 
-def select_subset(photo_dir, sweep_log_path, rule, limit):
-    """Pilih subset foto. Kembalikan (daftar dict foto, catatan log).
+def select_subset(photo_dir, sweep_log_path, rule, limit, resolutions=None):
+    """Pilih subset foto yang menjangkau SEMUA resolusi. Kembalikan
+    (daftar dict foto, catatan log).
 
-    Setiap dict: {"path", "exposure", "focus", "saturation", "contrast",
-    "source"} — source = "sweep-log" atau "first-n-fallback".
+    Setiap dict: {"path", "resolution", "brightness", "exposure", "focus",
+    "saturation", "contrast", "source"} — source = "sweep-log" atau
+    "first-n-fallback". brightness = PWM lampu (int 0-255) atau None
+    (foto v1 / tanpa tag _b). `resolutions` = list tag kanonik yang diminta
+    (--resolutions) atau None (= semua resolusi yang ada di log / folder).
+    `limit` adalah TOTAL di semua resolusi (bukan per resolusi): kandidat
+    per resolusi di-interleave round-robin (urut RESOLUTIONS) lalu dipotong
+    di limit, supaya tiap resolusi kebagian jatah.
     """
     all_files = sorted(
         os.path.join(photo_dir, f) for f in os.listdir(photo_dir)
@@ -767,62 +886,150 @@ def select_subset(photo_dir, sweep_log_path, rule, limit):
         and os.path.isfile(os.path.join(photo_dir, f)))
     if not all_files:
         return [], f"TIDAK ADA foto di {photo_dir}"
-    if rule == "first-n":
-        picked = [{"path": p, "exposure": None, "focus": None,
-                   "saturation": None, "contrast": None,
-                   "source": "first-n"} for p in all_files[:limit]]
-        return picked, (f"rule=first-n: {len(picked)} foto pertama "
-                        f"dari {len(all_files)}")
+    # Resolusi yang ada di folder (dari tag nama file; tanpa tag = 4K).
+    present_in_folder = [r for r in RESOLUTIONS
+                         if any(resolution_from_filename(f) == r
+                                for f in all_files)]
 
-    # sharpest-per-exposure dari sweep log (BEBAS-GT: hanya sharpness).
+    def _first_n(file_list, source, note_prefix):
+        """N foto pertama dari file_list (sudah terfilter resolusi)."""
+        picked = [{"path": p,
+                   "resolution": resolution_from_filename(os.path.basename(p)),
+                   "brightness": brightness_from_filename(os.path.basename(p)),
+                   "exposure": None, "focus": None,
+                   "saturation": None, "contrast": None,
+                   "source": source} for p in file_list[:limit]]
+        return picked, f"{note_prefix}: {len(picked)} foto"
+
+    def _in_scope_files(wanted):
+        """File di folder yang resolusinya masuk `wanted`."""
+        return [p for p in all_files
+                if resolution_from_filename(os.path.basename(p)) in wanted]
+
+    if rule == "first-n":
+        wanted = resolutions if resolutions else present_in_folder
+        in_scope = _in_scope_files(wanted)
+        if not in_scope:
+            return [], (f"rule=first-n: tidak ada foto resolusi "
+                        f"{', '.join(wanted)} di {photo_dir} "
+                        f"(yang ada: {', '.join(present_in_folder)})")
+        return _first_n(in_scope, "first-n",
+                        f"rule=first-n (resolusi {', '.join(wanted)})")
+
+    # sharpest-per-exposure PER RESOLUSI dari sweep log (BEBAS-GT: hanya
+    # sharpness). Tanpa log yang bisa dibaca -> fallback first-n, tetap
+    # dalam resolusi yang diminta (atau semua yang ada di folder).
     rows = read_sweep_log(sweep_log_path) if sweep_log_path else None
     if rows is None:
-        picked = [{"path": p, "exposure": None, "focus": None,
-                   "saturation": None, "contrast": None,
-                   "source": "first-n-fallback"} for p in all_files[:limit]]
+        wanted = resolutions if resolutions else present_in_folder
+        in_scope = _in_scope_files(wanted)
+        if not in_scope:
+            return [], ("rule=sharpest-per-exposure: sweep log tidak "
+                        "diberikan / tidak bisa dibaca dan tidak ada foto "
+                        f"resolusi {', '.join(wanted)} di folder "
+                        "-> tidak ada foto dipilih")
         reason = ("sweep log tidak diberikan / tidak bisa dibaca "
                   "(kolom photo_file+exposure wajib) -> fallback first-n")
-        return picked, f"rule=sharpest-per-exposure: {reason}: {len(picked)} foto"
+        return _first_n(in_scope, "first-n-fallback",
+                        f"rule=sharpest-per-exposure: {reason}")
 
     by_name = {os.path.basename(p): p for p in all_files}
     usable = [r for r in rows if r["photo_file"] in by_name]
     if not usable:
-        picked = [{"path": p, "exposure": None, "focus": None,
-                   "saturation": None, "contrast": None,
-                   "source": "first-n-fallback"} for p in all_files[:limit]]
-        return picked, ("rule=sharpest-per-exposure: tidak ada baris sweep log "
-                        "yang cocok dengan foto di folder -> fallback first-n: "
-                        f"{len(picked)} foto")
+        wanted = resolutions if resolutions else present_in_folder
+        in_scope = _in_scope_files(wanted)
+        if not in_scope:
+            return [], ("rule=sharpest-per-exposure: tidak ada baris sweep "
+                        "log yang cocok dengan foto di folder dan tidak ada "
+                        f"foto resolusi {', '.join(wanted)} -> tidak ada "
+                        "foto dipilih")
+        return _first_n(
+            in_scope, "first-n-fallback",
+            "rule=sharpest-per-exposure: tidak ada baris sweep log yang "
+            "cocok dengan foto di folder -> fallback first-n")
 
-    # Foto tertajam per exposure: sharpness tertinggi (kolom sharpness
-    # sweep_log.csv, Laplacian variance — metrik bebas-GT). Bila kolom
-    # sharpness tidak ada di log, nilainya 0.0 untuk semua baris.
-    by_exp = {}
-    for r in usable:
-        by_exp.setdefault(r["exposure"], []).append(r)
-    chosen = {}
-    for exp, group in by_exp.items():
-        best = sorted(group, key=lambda r: -r["sharpness"])[0]
-        chosen[best["photo_file"]] = best
-    # Foto tengah: exposure paling dekat -6 (seri: sharpness tertinggi).
-    center = sorted(usable,
-                    key=lambda r: (abs(r["exposure"] - (-6.0)),
-                                   -r["sharpness"]))[0]
-    chosen[center["photo_file"]] = center
+    # Default (tanpa --resolutions): semua resolusi yang ada di log.
+    if resolutions is None:
+        wanted = [r for r in RESOLUTIONS
+                  if any(u["resolution"] == r for u in usable)]
+    else:
+        wanted = resolutions
+    # Resolusi yang diminta tapi tidak ada di log (dicatat, dilewati).
+    missing = [r for r in wanted
+               if not any(u["resolution"] == r for u in usable)]
+    usable = [r for r in usable if r["resolution"] in wanted]
+    if not usable:
+        in_scope = _in_scope_files(wanted)
+        if not in_scope:
+            return [], ("rule=sharpest-per-exposure: resolusi yang diminta "
+                        f"({', '.join(wanted)}) tidak ada di sweep log "
+                        "maupun di folder -> tidak ada foto dipilih")
+        return _first_n(
+            in_scope, "first-n-fallback",
+            "rule=sharpest-per-exposure: resolusi yang diminta tidak ada "
+            "di sweep log -> fallback first-n")
+
+    # Per resolusi: foto tertajam per exposure (sharpness tertinggi —
+    # kolom sharpness sweep_log.csv, Laplacian variance, metrik bebas-GT;
+    # bila kolom sharpness tidak ada di log, nilainya 0.0 untuk semua
+    # baris) DITAMBAH foto tengah per resolusi (exposure paling dekat -6;
+    # seri: sharpness tertinggi). TIDAK PERNAH memakai lolos/bias.
+    per_res = {}
+    centers = {}
+    for res in wanted:
+        group_res = [r for r in usable if r["resolution"] == res]
+        if not group_res:
+            continue
+        chosen = {}
+        by_exp = {}
+        for r in group_res:
+            by_exp.setdefault(r["exposure"], []).append(r)
+        for exp, group in by_exp.items():
+            best = sorted(group, key=lambda r: -r["sharpness"])[0]
+            chosen[best["photo_file"]] = best
+        center = sorted(group_res,
+                        key=lambda r: (abs(r["exposure"] - (-6.0)),
+                                       -r["sharpness"]))[0]
+        chosen[center["photo_file"]] = center
+        centers[res] = center
+        per_res[res] = sorted(chosen.values(),
+                              key=lambda r: (r["exposure"], r["photo_file"]))
+    # Interleave round-robin antar resolusi (urut RESOLUTIONS), potong di
+    # limit — limit adalah TOTAL di semua resolusi, bukan per resolusi.
+    picked_rows = []
+    queues = {res: list(per_res.get(res, [])) for res in wanted}
+    while len(picked_rows) < limit and any(queues.values()):
+        for res in wanted:
+            if len(picked_rows) >= limit:
+                break
+            if queues[res]:
+                picked_rows.append(queues[res].pop(0))
     picked = []
-    for r in sorted(chosen.values(), key=lambda r: (r["exposure"],
-                                                    r["photo_file"])):
+    for r in sorted(picked_rows,
+                    key=lambda r: (RESOLUTIONS.index(r["resolution"]),
+                                   r["exposure"], r["photo_file"])):
         picked.append({"path": by_name[r["photo_file"]],
+                       "resolution": r["resolution"],
+                       "brightness": r.get("brightness"),
                        "exposure": r["exposure"], "focus": r["focus"],
                        "saturation": r["saturation"],
                        "contrast": r["contrast"], "source": "sweep-log"})
-    picked = picked[:limit]
     sharp_note = "" if all(r.get("has_sharpness") for r in usable) else \
         " (PERINGATAN: kolom sharpness tidak ada di sweep log -> sharpness=0)"
-    note = (f"rule=sharpest-per-exposure: {len(by_exp)} exposure di log, "
-            f"foto tengah exposure={center['exposure']:.0f} "
-            f"({center['photo_file']}), dipilih {len(picked)} foto "
-            f"(limit {limit}){sharp_note}")
+    res_note = "" if all(r.get("has_resolution") for r in usable) else \
+        " (kolom resolution tidak ada di sweep log -> resolusi dari tag nama file, tanpa tag = 4K)"
+    counts = ", ".join(
+        f"{res}: {sum(1 for p in picked if p['resolution'] == res)} foto"
+        for res in wanted if any(p["resolution"] == res for p in picked))
+    center_note = ", ".join(
+        f"{res} tengah exp={centers[res]['exposure']:.0f}"
+        for res in wanted if res in centers)
+    missing_note = (f" (resolusi diminta tapi tidak ada di log: "
+                    f"{', '.join(missing)})" if missing else "")
+    note = (f"rule=sharpest-per-exposure per resolusi: {counts}; "
+            f"foto tengah ({center_note}); dipilih {len(picked)} foto "
+            f"(limit {limit} TOTAL di semua resolusi)"
+            f"{missing_note}{sharp_note}{res_note}")
     return picked, note
 
 
@@ -972,17 +1179,21 @@ def _measure_row(photo_file, meta, lid, method, d_px, mmpp_eff, edsr_path,
                  seconds):
     """Satu baris CSV dari diameter px terukur (atau None bila MIC gagal)."""
     gt = GT_VMS[lid]
+    bri = meta.get("brightness")
+    bri = "" if bri is None else bri
     if d_px is None or not math.isfinite(d_px):
-        return {"photo_file": photo_file, "exposure": meta["exposure"],
+        return {"photo_file": photo_file, "resolution": meta.get("resolution") or "4K",
+                "exposure": meta["exposure"],
                 "focus": meta["focus"], "saturation": meta["saturation"],
-                "contrast": meta["contrast"], "hole_id": lid, "gt_mm": gt,
+                "contrast": meta["contrast"], "brightness": bri, "hole_id": lid, "gt_mm": gt,
                 "method": method, "d_mm": "", "err_mm": "", "pass": 0,
                 "edsr_path": edsr_path, "seconds": seconds}
     d_mm = float(d_px) * mmpp_eff
     err = d_mm - gt
-    return {"photo_file": photo_file, "exposure": meta["exposure"],
+    return {"photo_file": photo_file, "resolution": meta.get("resolution") or "4K",
+            "exposure": meta["exposure"],
             "focus": meta["focus"], "saturation": meta["saturation"],
-            "contrast": meta["contrast"], "hole_id": lid, "gt_mm": gt,
+            "contrast": meta["contrast"], "brightness": bri, "hole_id": lid, "gt_mm": gt,
             "method": method, "d_mm": f"{d_mm:.4f}", "err_mm": f"{err:+.4f}",
             "pass": 1 if abs(err) <= tol(gt) else 0,
             "edsr_path": edsr_path, "seconds": seconds}
@@ -1026,7 +1237,8 @@ def process_photo(photo_meta, args, csv_writer, log_lines):
     stem = os.path.splitext(photo_file)[0]
     t_photo = time.time()
     edsr_path = "not-run"
-    log_lines.append(f"--- {photo_file} ---")
+    log_lines.append(f"--- {photo_file} (resolusi "
+                     f"{photo_meta.get('resolution') or '4K'}) ---")
     try:
         img = cv2.imread(path)
         if img is None:
@@ -1047,7 +1259,11 @@ def process_photo(photo_meta, args, csv_writer, log_lines):
             raise RuntimeError(f"crop gagal untuk {missing}")
         log_lines.append(f"  crop: 11 crop di {crop_dir}")
 
-        # 2) EDSR x4 (kecuali --skip-edsr).
+        # 2) EDSR x4 (kecuali --skip-edsr). Crop di-upscale 4x apa pun
+        #    resolusi sumbernya (4K/2K/1080/720); mm/px sudah dihitung dari
+        #    lebar foto aktual di atas, jadi konversi d_mm tetap benar.
+        log_lines.append("  EDSR: upscale 4x (tetap 4x apa pun resolusi "
+                         f"sumber {photo_meta.get('resolution') or '4K'})")
         edsr_path = "skipped"
         edsr_out_dir = None
         edsr_seconds = 0.0
@@ -1190,9 +1406,16 @@ def main():
                          "menurut kolom sharpness sweep log + foto tengah; "
                          "bebas-GT, TIDAK PERNAH memakai lolos/bias)")
     ap.add_argument("--limit", type=int, default=12,
-                    help="maksimal foto (default: 12 — EDSR berat, jadi 12 "
-                         "adalah kompromi antara cakupan dan waktu jalan; "
+                    help="maksimal foto TOTAL di semua resolusi (default: "
+                         "12 — EDSR berat, jadi 12 adalah kompromi antara "
+                         "cakupan dan waktu jalan; kandidat per resolusi "
+                         "di-interleave round-robin lalu dipotong di limit; "
                          "bisa dinaikkan dengan --limit N)")
+    ap.add_argument("--resolutions", default=None,
+                    help="resolusi sumber yang dipilih, dipisah koma, "
+                         "mis. \"2K,720\" atau \"2K\" (case-insensitive; "
+                         "pilihan: 4K, 2K, 1080, 720; default: semua "
+                         "resolusi yang ada di sweep log)")
     ap.add_argument("--ui-root", default=None,
                     help="root repo UI skripsi (default: path UI Eril)")
     ap.add_argument("--clean-root", default=None,
@@ -1204,6 +1427,13 @@ def main():
     ap.add_argument("--skip-edsr", action="store_true",
                     help="ukur RAW + Bicubic saja (tes tanpa torch/EDSR)")
     args = ap.parse_args()
+
+    # Validasi --resolutions (tag tidak dikenal -> berhenti dengan pesan
+    # jelas, bukan traceback di tengah jalan).
+    try:
+        args.resolutions = parse_resolutions_arg(args.resolutions)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     # Mode ALL-IN: tanpa argumen, resolve folder foto default berurutan.
     if args.photo_dir is None:
@@ -1272,21 +1502,25 @@ def main():
                  f"(tanpa --sweep-log dicari otomatis; bila tidak ketemu "
                  f"-> fallback first-n)",
                  f"rule={args.rule} limit={args.limit} "
+                 f"(limit = TOTAL di semua resolusi) "
+                 f"resolutions={','.join(args.resolutions) if args.resolutions else 'semua yang ada di log'} "
                  f"skip_edsr={args.skip_edsr} timeout={args.timeout}",
                  f"edsr_script={args.edsr_script}",
                  f"clean_root={args.clean_root}",
                  f"output_dir={args.output_dir}"]
 
     picked, sel_note = select_subset(args.photo_dir, args.sweep_log,
-                                     args.rule, args.limit)
+                                     args.rule, args.limit, args.resolutions)
     log_lines.append(f"subset: {sel_note}")
     print(f"Subset: {sel_note}", flush=True)
     for p in picked:
         print(f"  - {os.path.basename(p['path'])} "
+              f"res={p['resolution']} bri={p.get('brightness')} "
               f"exp={p['exposure']} focus={p['focus']} "
               f"sat={p['saturation']} con={p['contrast']} "
               f"({p['source']})", flush=True)
         log_lines.append(f"  picked: {os.path.basename(p['path'])} "
+                         f"res={p['resolution']} bri={p.get('brightness')} "
                          f"exp={p['exposure']} focus={p['focus']} "
                          f"sat={p['saturation']} con={p['contrast']} "
                          f"({p['source']})")
@@ -1296,6 +1530,24 @@ def main():
         with open(log_path, "a", encoding="utf-8") as fh:
             fh.write("\n".join(log_lines) + "\n")
         return 1
+
+    # CSV lama (sebelum kolom resolution / brightness) tidak boleh
+    # di-append begitu saja — baris baru akan geser kolom. Pindahkan ke
+    # file arsip dan tulis header baru (dengan kolom resolution +
+    # brightness).
+    if os.path.exists(csv_path) and os.path.getsize(csv_path) > 0:
+        with open(csv_path, encoding="utf-8") as fh:
+            old_header = fh.readline()
+        if "resolution" not in old_header or "brightness" not in old_header:
+            legacy = os.path.join(
+                args.output_dir,
+                "edsr_measurements_no_res_%s.csv"
+                % datetime.now().strftime("%Y%m%d_%H%M%S"))
+            os.rename(csv_path, legacy)
+            log_lines.append(f"CSV lama tanpa kolom resolution/brightness dipindah ke "
+                             f"{legacy} (header baru ditulis)")
+            print(f"CSV lama tanpa kolom resolution/brightness dipindah ke {legacy}",
+                  flush=True)
 
     new_csv = not os.path.exists(csv_path) or os.path.getsize(csv_path) == 0
     n_ok = n_fail = 0
