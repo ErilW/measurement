@@ -397,111 +397,17 @@ def measure_hole_mic(image, roi=None, scale=1.0):
 
 # ---------------------------------------------------------------------------
 # FIT TAMBAHAN — Kasa + RANSAC (6 Des 2026, perintah Eril: "kenapa ga
-# pakai ransac juga di sr?"). Disalin verbatim dari measure_eda.py
-# (fit_kasa / fit_ransac / _circle_3pts / contour_points / largest_contour)
-# supaya angka SR bisa dibandingkan langsung dengan angka sweep v2.
+# pakai ransac juga di sr?"). DIPAKAI dari measure_eda.py (satu sumber,
+# file yang sama di root repo) — TIDAK diduplikat di sini (koreksi
+# 6 Des 2026: RANSAC sudah ada di measure_eda, jadi import saja).
 # TIDAK ADA pembatasan pemilihan tepi: semua titik kontur dipakai;
 # RANSAC memakai inlier band yang DI-SCALE dengan skala gambar
 # (1,0 px di skala 1 = 4,0 px di skala 4) — ambang yang tidak di-scale
 # terbukti terlalu ketat (verifikasi_fit_sr.py: L01 RANSAC skala 4
 # 14,2962 dgn thr 1,0 px vs 14,2281 dgn thr 4,0 px).
 # ---------------------------------------------------------------------------
-def largest_contour(mask):
-    """Kontur terluas dari sebuah mask; None bila tidak ada."""
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
-                                   cv2.CHAIN_APPROX_SIMPLE)
-    if not contours:
-        return None
-    return max(contours, key=cv2.contourArea)
-
-
-def contour_points(contour):
-    """Kontur OpenCV -> array titik (N, 2) float32 untuk Kasa/RANSAC."""
-    if contour is None:
-        return None
-    return np.asarray(contour, dtype=np.float32).reshape(-1, 2)
-
-
-def fit_kasa(points):
-    """Kasa: fitting lingkaran ALJABAR (Kasa algebraic LS) x^2+y^2+Dx+Ey+F=0
-    pada titik tepi. Ini BUKAN least-squares geometris (jarak tegak lurus);
-    labelnya "kasa", bukan "ls", supaya tidak disangka geometris."""
-    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
-    if len(pts) < 3:
-        return None
-    x, y = pts[:, 0], pts[:, 1]
-    a = np.column_stack([x, y, np.ones_like(x)])
-    b = -(x ** 2 + y ** 2)
-    sol, *_ = np.linalg.lstsq(a, b, rcond=None)
-    d, e, f = (float(v) for v in sol)
-    r2 = (d * d + e * e) / 4.0 - f
-    if not np.isfinite(r2) or r2 <= 0:
-        return None
-    return 2.0 * float(math.sqrt(r2))
-
-
-def _circle_3pts(p1, p2, p3):
-    """Lingkaran lewat 3 titik (circumcircle). Kembalikan (cx, cy, r)
-    atau None bila titik hampir segaris."""
-    (x1, y1), (x2, y2), (x3, y3) = p1, p2, p3
-    d = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
-    if abs(d) < 1e-9:
-        return None
-    ux = ((x1 ** 2 + y1 ** 2) * (y2 - y3) +
-          (x2 ** 2 + y2 ** 2) * (y3 - y1) +
-          (x3 ** 2 + y3 ** 2) * (y1 - y2)) / d
-    uy = ((x1 ** 2 + y1 ** 2) * (x3 - x2) +
-          (x2 ** 2 + y2 ** 2) * (x1 - x3) +
-          (x3 ** 2 + y3 ** 2) * (x2 - x1)) / d
-    r = float(math.hypot(x1 - ux, y1 - uy))
-    return float(ux), float(uy), r
-
-
-def fit_ransac(points, n_iter=200, thresh_px=1.0, seed=0):
-    """RANSAC circle fit (3-point / circumcircle + refit Kasa).
-
-    Acak triplet titik tepi, fit lingkaran lewat ketiganya, hitung
-    berapa titik tepi yang cocok (inlier: jarak ke lingkaran <=
-    thresh_px). Ulangi n_iter kali, ambil lingkaran dengan inlier
-    terbanyak, lalu refit Kasa pakai inlier-nya saja supaya akurat.
-    Deterministik: seed tetap (0) supaya foto yang sama selalu memberi
-    hasil yang sama. Kembalikan diameter_px atau None bila gagal."""
-    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
-    n = len(pts)
-    if n < 3:
-        return None
-    rng = np.random.default_rng(seed)
-    cen = pts.mean(axis=0)
-    r_med = float(np.median(np.hypot(pts[:, 0] - cen[0],
-                                     pts[:, 1] - cen[1])))
-    if not np.isfinite(r_med) or r_med <= 0:
-        return None
-    best = None
-    for _ in range(int(n_iter)):
-        idx = rng.choice(n, 3, replace=False)
-        c = _circle_3pts(pts[idx[0]], pts[idx[1]], pts[idx[2]])
-        if c is None:
-            continue
-        cx, cy, r = c
-        if r < 0.3 * r_med or r > 3.0 * r_med:
-            continue
-        dist = np.abs(np.hypot(pts[:, 0] - cx, pts[:, 1] - cy) - r)
-        inl = int((dist <= thresh_px).sum())
-        if best is None or inl > best[3]:
-            best = (cx, cy, r, inl)
-    if best is None:
-        return None
-    cx, cy, r, _n_inl = best
-    dist = np.abs(np.hypot(pts[:, 0] - cx, pts[:, 1] - cy) - r)
-    inl_pts = pts[dist <= thresh_px]
-    if len(inl_pts) >= 3:
-        try:
-            d_refit = fit_kasa(inl_pts)
-            if d_refit is not None and np.isfinite(d_refit) and d_refit > 0:
-                return float(d_refit)
-        except Exception:
-            pass
-    return 2.0 * float(r)
+from measure_eda import (fit_kasa, fit_ransac, contour_points,
+                         largest_contour)
 
 
 # ---------------------------------------------------------------------------
