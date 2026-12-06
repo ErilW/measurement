@@ -956,7 +956,11 @@ def run_ui_model(model_key, crops_bgr, work_dir, sr_engine_dir, timeout):
     if not ok:
         raise RuntimeError(res)
     out = res
-    missing = [l for l in LIDS if l not in out]
+    # Cek kunci yang BENAR-BENAR diminta (L01..L11 di mode satu foto,
+    # atau pid__L01 di mode batch) — BUKAN asumsi LIDS polos. BUG 6 Des
+    # 2026: cek LIDS polos selalu gagal di mode batch (kunci gabungan
+    # pid__lid), semua 6.513 foto EDSR jadi skip padahal engine jalan.
+    missing = [k for k in crops_bgr if k not in out]
     if missing:
         raise RuntimeError(f"UI {ui_name} tidak menghasilkan crop: {missing}")
     return out
@@ -1443,6 +1447,12 @@ def _done_in_csv(out_csv):
                 pf = row.get("photo_file", "")
                 m = row.get("model", "")
                 if not pf or not m:
+                    continue
+                # Baris skip (mis. UI SR gagal) BUKAN selesai — resume
+                # harus mengulang model itu, bukan melewatinya. BUG 6 Des
+                # 2026: 6.513 baris skip EDSR ikut dihitung selesai,
+                # resume jadi melewati semua foto itu selamanya.
+                if row.get("status") == "skip":
                     continue
                 done.add((pf, m))
                 if m == "raw":
