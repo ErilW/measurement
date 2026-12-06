@@ -35,12 +35,21 @@ Konteks (mengikat):
 
 Varian per lubang (semua dari crop yang SAMA; kalibrasi hanya mengubah mm/px):
   - Tepi (edge): otsu, canny, zernike-approx (aproksimasi sub-pixel,
-    BUKAN momen penuh — lihat komentar edge_zernike_approx).
+    BUKAN momen penuh — lihat komentar edge_zernike_approx), adaptive
+    (threshold lokal Gaussian), clahe-otsu (CLAHE + Otsu),
+    canny-steger (sub-pixel: Canny + interpolasi parabola gradien,
+    Cheng et al. 2025), canny-zernike (sub-pixel: Canny + momen
+    Zernike A11/A20 penuh, Du et al. 2026).
   - Pasang (fitting): mic, mcc, kasa (Kasa algebraic LS), area, ransac
     (RANSAC 3-point/circumcircle + refit Kasa pada inlier; deterministik,
     seed 0 — otomatis seperti operator VMS yang pilih 3 titik bagus).
   - Kalibrasi: wplat, bottom.
-  Total 3 x 5 x 2 = 30 varian diameter (mm) + 30 kolom error.
+  Total 7 x 5 x 2 = 70 varian diameter (mm) + 70 kolom error.
+  Parameter segmentasi (blur/close/blur-type + parameter tiap metode
+  tepi) bisa diubah lewat CLI (--blur-k, --close-k, --blur-type,
+  --edge, --adaptive-block, --adaptive-c, --clahe-clip); nilai
+  blur/close ditulis di skala 1 dan di-scale otomatis dengan skala
+  gambar (5 -> 21 di skala 4, seperti mic_kernel_params).
 
 Metrik citra per lubang — prediktor UTAMA (bebas GT, dipakai untuk
 korelasi/mediasi): gray_crop, r50_px (jari-jari mentah 50% tepi, px),
@@ -107,7 +116,12 @@ RESOLUTION_BY_WIDTH = {w: label for w, _h, label in RESOLUTIONS}
 
 CROP_FACTOR = 3.1  # sisi crop = 3.1 x diameter px terdeteksi
 
-EDGES = ["otsu", "canny", "zernike-approx"]
+EDGES = ["otsu", "canny", "zernike-approx", "adaptive", "clahe-otsu",
+         "canny-steger", "canny-zernike"]
+# Tepi yang titiknya sudah sub-pixel (array float (N,1,2)), bukan kontur
+# piksel bulat: di loop fitting, points-nya dipakai langsung (bukan
+# lewat contour_points).
+SUBPIXEL_EDGES = {"zernike-approx", "canny-steger", "canny-zernike"}
 FITS = ["mic", "mcc", "kasa", "area", "ransac"]
 CALIBS = ["wplat", "bottom"]
 
@@ -231,14 +245,93 @@ def resolve_resolution(photo_file, width=None, height=None):
 # transform HARUS DIST_MASK_PRECISE (Euclidean eksak); chamfer 5x5
 # meremehkan jarak ~1,3% (~0,1 mm pada skala lubang).
 # ---------------------------------------------------------------------------
-def mic_kernel_params(scale):
-    """Parameter MIC untuk satu skala gambar. scale=1.0 -> (5, 5, 30)."""
+def mic_kernel_params(scale, blur_k=5, close_k=5):
+    """Parameter MIC untuk satu skala gambar. scale=1.0 -> (5, 5, 30).
+    blur_k/close_k ditulis di skala 1 (default warisan 5) dan di-scale
+    dengan skala gambar — 5 -> 21 di skala 4."""
     s = float(scale)
-    k = int(round(5.0 * s))
+    k = int(round(float(blur_k) * s))
     if k % 2 == 0:
         k += 1
     k = max(k, 1)
-    return {"blur_k": k, "close_k": k, "min_area": 30.0 * s * s}
+    kc = int(round(float(close_k) * s))
+    if kc % 2 == 0:
+        kc += 1
+    kc = max(kc, 1)
+    return {"blur_k": k, "close_k": kc, "min_area": 30.0 * s * s}
+
+
+def default_seg_params():
+    """Parameter segmentasi default (baseline warisan): blur/close 5x5
+    Gaussian, adaptive block 101 / C 5, CLAHE clipLimit 2,0, jendela
+    Zernike 7x7. Nilai blur/close di skala 1 — di-scale otomatis."""
+    return {"blur_k": 5, "close_k": 5, "blur_type": "gaussian",
+            "adaptive_block": 101, "adaptive_c": 5, "clahe_clip": 2.0,
+            "zernike_win": 7}
+
+
+def _seg_params(params):
+    """Gabung dict parameter yang diberikan dengan default (kunci yang
+    tidak diberikan / None memakai default)."""
+    p = default_seg_params()
+    if params:
+        for k, v in params.items():
+            if v is not None and k in p:
+                p[k] = v
+    return p
+
+
+def _scaled_blur_k(blur_k, scale):
+    """Kernel blur di skala gambar (ganjil, >=1)."""
+    k = int(round(float(blur_k) * float(scale)))
+    if k % 2 == 0:
+        k += 1
+    return max(k, 1)
+
+
+def apply_blur(gray, blur_k, blur_type="gaussian"):
+    """Blur sebelum threshold/deteksi tepi. blur_k = ukuran kernel
+    AKHIR (sudah di-scale dengan skala gambar oleh pemanggil).
+    gaussian = GaussianBlur (warisan); bilateral = bilateralFilter
+    (Cheng et al. 2025 memakai bilateral sebagai denoising yang tidak
+    mengaburkan tepi) dengan d = blur_k, sigmaColor = sigmaSpace = 75."""
+    k = int(blur_k)
+    if k % 2 == 0:
+        k += 1
+    k = max(k, 1)
+    if blur_type == "bilateral":
+        return cv2.bilateralFilter(gray, k, 75, 75)
+    return cv2.GaussianBlur(gray, (k, k), 0)
+
+
+def _pick_component(binary, min_area):
+    """Pilih komponen terhubung terdekat pusat crop dari citra biner.
+    Kembalikan mask uint8 komponen itu, atau None."""
+    n, labels, stats, centroids = cv2.connectedComponentsWithStats(
+        (binary > 0).astype(np.uint8), connectivity=8)
+    if n <= 1:
+        return None
+    h, w = binary.shape
+    centre = np.array([w / 2.0, h / 2.0])
+    best_label, best_dist = None, None
+    for label in range(1, n):
+        if stats[label, cv2.CC_STAT_AREA] < min_area:
+            continue
+        d = float(np.hypot(*(centroids[label] - centre)))
+        if best_dist is None or d < best_dist:
+            best_label, best_dist = label, d
+    if best_label is None:
+        return None
+    return np.where(labels == best_label, 255, 0).astype(np.uint8)
+
+
+def _close_and_pick(binary, close_k, min_area):
+    """MORPH_CLOSE (elips) lalu pilih komponen terdekat pusat."""
+    binary = cv2.morphologyEx(
+        binary, cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                  (close_k, close_k)))
+    return _pick_component(binary, min_area)
 
 
 def maximum_inscribed_circle(mask):
@@ -278,37 +371,66 @@ def maximum_inscribed_circle(mask):
     return cx + dx, cy + dy, radius
 
 
-def segment_hole_mask(gray_roi, scale=1.0):
-    """Segmentasi siluet lubang di dalam satu crop (Otsu -> closing ->
-    komponen terdekat pusat crop = lubang target). Kembalikan mask uint8
-    terisi, atau None. scale=1.0 -> kernel blur/close 5, min-area 30."""
-    kp = mic_kernel_params(scale)
-    blur = cv2.GaussianBlur(gray_roi, (kp["blur_k"], kp["blur_k"]), 0)
+def segment_hole_mask(gray_roi, scale=1.0, params=None):
+    """Segmentasi siluet lubang di dalam satu crop (blur -> Otsu ->
+    closing -> komponen terdekat pusat crop = lubang target).
+    Kembalikan mask uint8 terisi, atau None. scale=1.0, parameter
+    default -> kernel blur/close 5, min-area 30. Parameter lewat
+    dict params (lihat default_seg_params); blur/close di-scale
+    dengan skala gambar."""
+    p = _seg_params(params)
+    kp = mic_kernel_params(scale, p["blur_k"], p["close_k"])
+    blur = apply_blur(gray_roi, kp["blur_k"], p["blur_type"])
     _, binary = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     h, w = binary.shape
     if binary[h // 2, w // 2] == 0:
         binary = cv2.bitwise_not(binary)
-    binary = cv2.morphologyEx(
-        binary, cv2.MORPH_CLOSE,
-        cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
-                                  (kp["close_k"], kp["close_k"])),
-    )
-    n, labels, stats, centroids = cv2.connectedComponentsWithStats(
-        (binary > 0).astype(np.uint8), connectivity=8
-    )
-    if n <= 1:
-        return None
-    centre = np.array([w / 2.0, h / 2.0])
-    best_label, best_dist = None, None
-    for label in range(1, n):
-        if stats[label, cv2.CC_STAT_AREA] < kp["min_area"]:
-            continue
-        d = float(np.hypot(*(centroids[label] - centre)))
-        if best_dist is None or d < best_dist:
-            best_label, best_dist = label, d
-    if best_label is None:
-        return None
-    return np.where(labels == best_label, 255, 0).astype(np.uint8)
+    return _close_and_pick(binary, kp["close_k"], kp["min_area"])
+
+
+def segment_hole_mask_adaptive(gray_roi, scale=1.0, params=None):
+    """Segmentasi dengan threshold ADAPTIF Gaussian (bukan Otsu global):
+    tiap piksel dibandingkan dengan rata-rata lokal di jendela
+    block x block dikurangi C. Cocok bila cahaya tidak rata di dalam
+    crop. CATATAN (diuji 6 Des 2026, 4 foto): di citra kita daerah
+    seragam (interior lubang terang DAN plat gelap) sama-sama lolos
+    ambang lokal, jadi mask cenderung kegedean sistematis
+    (bias +0,15..+0,30 mm) — metode ini kalah dari Otsu di foto ini.
+    Tetap disediakan sebagai varian eksperimen (perintah Eril)."""
+    p = _seg_params(params)
+    kp = mic_kernel_params(scale, p["blur_k"], p["close_k"])
+    blur = apply_blur(gray_roi, kp["blur_k"], p["blur_type"])
+    h, w = blur.shape
+    block = int(p["adaptive_block"])
+    if block % 2 == 0:
+        block += 1
+    # blockSize harus ganjil dan lebih kecil dari sisi crop.
+    block = max(3, min(block, (min(h, w) // 2) * 2 - 1))
+    binary = cv2.adaptiveThreshold(
+        blur, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY, block, float(p["adaptive_c"]))
+    if binary[h // 2, w // 2] == 0:
+        binary = cv2.bitwise_not(binary)
+    return _close_and_pick(binary, kp["close_k"], kp["min_area"])
+
+
+def segment_hole_mask_clahe(gray_roi, scale=1.0, params=None):
+    """Segmentasi CLAHE + Otsu (Pradhan & Sarlo 2026 memakai
+    CLAHE-and-threshold sebagai salah satu mask): CLAHE
+    (clipLimit, tile 8x8) menaikkan kontras lokal dulu, baru blur
+    dan Otsu global. Diuji 6 Des 2026, 4 foto: sedikit di bawah Otsu
+    (MAE Kasa 0,070-0,140 vs Otsu 0,059-0,119) — dekat, bukan menang."""
+    p = _seg_params(params)
+    kp = mic_kernel_params(scale, p["blur_k"], p["close_k"])
+    enh = cv2.createCLAHE(clipLimit=float(p["clahe_clip"]),
+                          tileGridSize=(8, 8)).apply(gray_roi)
+    blur = apply_blur(enh, kp["blur_k"], p["blur_type"])
+    _, binary = cv2.threshold(blur, 0, 255,
+                              cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    h, w = binary.shape
+    if binary[h // 2, w // 2] == 0:
+        binary = cv2.bitwise_not(binary)
+    return _close_and_pick(binary, kp["close_k"], kp["min_area"])
 
 
 def largest_contour(mask):
@@ -680,22 +802,42 @@ def compute_image_metrics(crop, ccx, ccy, r_otsu, gt_mm, mmpp_wplat):
 # TEPI (EDGE) — tiga cara mengambil tepi lubang dari crop yang sama.
 # Setiap fungsi kembalikan (mask_terisi, contour/points) atau (None, None).
 # ---------------------------------------------------------------------------
-def edge_otsu(crop):
-    """Tepi Otsu: segment_hole_mask (mic.py) -> mask + kontur terluas."""
-    mask = segment_hole_mask(crop, scale=1.0)
+def edge_otsu(crop, scale=1.0, params=None):
+    """Tepi Otsu: segment_hole_mask -> mask + kontur terluas."""
+    mask = segment_hole_mask(crop, scale=scale, params=params)
     if mask is None:
         return None, None
     return mask, largest_contour(mask)
 
 
-def edge_canny(crop, expected_d_px=None):
-    """Tepi Canny: cv2.Canny 50/150, kontur terluas = tepi lubang;
+def edge_adaptive(crop, scale=1.0, params=None):
+    """Tepi adaptive: segment_hole_mask_adaptive -> mask + kontur."""
+    mask = segment_hole_mask_adaptive(crop, scale=scale, params=params)
+    if mask is None:
+        return None, None
+    return mask, largest_contour(mask)
+
+
+def edge_clahe_otsu(crop, scale=1.0, params=None):
+    """Tepi CLAHE-Otsu: segment_hole_mask_clahe -> mask + kontur."""
+    mask = segment_hole_mask_clahe(crop, scale=scale, params=params)
+    if mask is None:
+        return None, None
+    return mask, largest_contour(mask)
+
+
+def edge_canny(crop, expected_d_px=None, scale=1.0, params=None):
+    """Tepi Canny: Canny (ambang 50/150 di skala 1, di-scale 1/skala —
+    lihat _canny_thresholds), kontur terluas = tepi lubang;
     mask terisi dibuat dari kontur itu (untuk MIC). Bila expected_d_px
     diketahui, hanya kontur yang luasnya >= 15% luas lubang yang
     diharapkan DAN pusatnya dekat pusat crop yang dipertimbangkan —
     fragmen busur tipis (luas kecil tapi bentang besar) ditolak."""
-    blur = cv2.GaussianBlur(crop, (5, 5), 0)
-    edges = cv2.Canny(blur, 50, 150)
+    p = _seg_params(params)
+    kp = mic_kernel_params(scale, p["blur_k"], p["close_k"])
+    blur = apply_blur(crop, kp["blur_k"], p["blur_type"])
+    lo, hi = _canny_thresholds(scale)
+    edges = cv2.Canny(blur, lo, hi)
     contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL,
                                    cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
@@ -770,6 +912,298 @@ def edge_zernike_approx(crop, ccx, ccy, r_otsu):
     mask = np.zeros(crop.shape, dtype=np.uint8)
     cv2.fillPoly(mask, [pts.astype(np.int32)], 255)
     return mask, pts
+
+
+def _canny_thresholds(scale):
+    """Ambang Canny (rendah, tinggi) untuk satu skala gambar. Ambang
+    ditulis di skala 1 (50/150, warisan) dan DI-SCALE 1/scale: tepi
+    yang sama tersebar di scale x lebih banyak piksel, jadi magnitudo
+    gradiennya ~1/scale — ambang tetap akan buta di skala 4 (diuji
+    6 Des 2026: blur 21 + Canny 50/150 di crop bicubic 4x memberi
+    NOL piksel tepi, magnitudo maks cuma 71). Skala 1 tidak berubah."""
+    s = max(float(scale), 1e-6)
+    lo = int(round(50.0 / s))
+    hi = int(round(150.0 / s))
+    return max(5, lo), max(10, hi)
+
+
+def _bilinear(img, xs, ys):
+    """Sampel bilinear citra 2D di koordinat (xs, ys) float (di luar
+    citra dijepit ke tepi). Dipakai Steger untuk gradien di +-1 px."""
+    h, w = img.shape
+    x0 = np.floor(xs).astype(int)
+    y0 = np.floor(ys).astype(int)
+    x1 = x0 + 1
+    y1 = y0 + 1
+    fx = xs - x0
+    fy = ys - y0
+    x0c = np.clip(x0, 0, w - 1)
+    x1c = np.clip(x1, 0, w - 1)
+    y0c = np.clip(y0, 0, h - 1)
+    y1c = np.clip(y1, 0, h - 1)
+    return (img[y0c, x0c] * (1 - fx) * (1 - fy)
+            + img[y0c, x1c] * fx * (1 - fy)
+            + img[y1c, x0c] * (1 - fx) * fy
+            + img[y1c, x1c] * fx * fy)
+
+
+def _mask_from_points(shape, pts, ccx=None, ccy=None):
+    """Mask terisi dari titik-titik tepi (untuk MIC — MIC butuh mask).
+    Titik sub-pixel dibulatkan ke int32 (seperti zernike-approx).
+    PENTING: fillPoly butuh titik terurut melingkar — titik Canny
+    datang dalam urutan scan (bukan sudut), jadi bila ccx/ccy
+    diberikan, titik diurutkan dulu menurut sudut terhadap pusat
+    lubang; tanpa pengurutan, fillPoly membuat poligon yang
+    berpotongan sendiri dan mask-nya salah (MIC ikut salah).
+    MASK SAJA yang dibersihkan (titik yang dikembalikan tetap apa
+    adanya — Kasa/RANSAC punya ketahanan sendiri): (1) titik yang
+    jari-jarinya menyimpang >5% dari median dibuang — satu titik
+    yang tertarik jauh ke dalam membuat takik dan MIC (jari-jari
+    minimum) langsung runtuh (diuji 6 Des 2026: L08 bicubic 4x,
+    satu titik 23 px ke dalam -> MIC -1,37 mm padahal Kasa +0,01);
+    (2) celah sudut >5 derajat diisi interpolasi sepanjang busur
+    (diuji: L11 bicubic 4x, celah 122 derajat -> tali busur memotong
+    mask, MIC -3,03 mm). Kembalikan (mask, titik_terurut)."""
+    pts = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
+    mask_pts = pts
+    if ccx is not None and ccy is not None and len(pts) > 2:
+        ang = np.arctan2(pts[:, 1] - ccy, pts[:, 0] - ccx)
+        order = np.argsort(ang)
+        pts = pts[order]
+        ang = ang[order]
+        mask_pts = pts
+        # (1) Buang pencilan jari-jari (untuk mask saja).
+        r = np.hypot(pts[:, 0] - ccx, pts[:, 1] - ccy)
+        r_med = float(np.median(r))
+        if r_med > 0:
+            keep = np.abs(r - r_med) <= 0.05 * r_med
+            if int(keep.sum()) >= 90:
+                mask_pts = pts[keep]
+                ang = ang[keep]
+                r = r[keep]
+        # (2) Isi celah sudut > 5 derajat dengan interpolasi busur.
+        if len(mask_pts) > 2:
+            ang_ext = np.concatenate([ang, ang[:1] + 2 * np.pi])
+            r_ext = np.concatenate([r, r[:1]])
+            gaps = np.diff(ang_ext)
+            fill_pts = []
+            for i, gap in enumerate(gaps):
+                if gap > math.radians(5.0):
+                    n_fill = int(gap / math.radians(5.0))
+                    for k in range(1, n_fill + 1):
+                        a = ang_ext[i] + gap * k / (n_fill + 1)
+                        rr = r_ext[i] + (r_ext[i + 1] - r_ext[i]) * k / (n_fill + 1)
+                        fill_pts.append((ccx + rr * math.cos(a),
+                                         ccy + rr * math.sin(a)))
+            if fill_pts:
+                all_pts = np.vstack([mask_pts, np.array(fill_pts)])
+                all_ang = np.concatenate(
+                    [ang, np.arctan2(np.array(fill_pts)[:, 1] - ccy,
+                                     np.array(fill_pts)[:, 0] - ccx)])
+                mask_pts = all_pts[np.argsort(all_ang)]
+    mask = np.zeros(shape, dtype=np.uint8)
+    cv2.fillPoly(mask, [mask_pts.astype(np.int32)], 255)
+    return mask, pts
+
+
+def _canny_edge_data(crop, ccx, ccy, r_otsu, scale=1.0, params=None):
+    """Bersama untuk canny-steger / canny-zernike: blur -> Canny
+    (ambang di-scale 1/skala) -> piksel tepi yang jaraknya dari pusat
+    crop di [0,5 .. 1,5]*r_otsu (buang tepi lubang tetangga di pinggir
+    crop). Kembalikan (pts (N,2) float64, gx, gy, mag, blurred) atau
+    None bila titik valid < 90."""
+    p = _seg_params(params)
+    kp = mic_kernel_params(scale, p["blur_k"], p["close_k"])
+    blur = apply_blur(crop, kp["blur_k"], p["blur_type"])
+    lo, hi = _canny_thresholds(scale)
+    edges = cv2.Canny(blur, lo, hi)
+    ys, xs = np.nonzero(edges)
+    if len(xs) < 90:
+        return None
+    pts = np.stack([xs, ys], axis=1).astype(np.float64)
+    r = np.hypot(pts[:, 0] - ccx, pts[:, 1] - ccy)
+    keep = (r >= 0.5 * r_otsu) & (r <= 1.5 * r_otsu)
+    pts = pts[keep]
+    if len(pts) < 90:
+        return None
+    gx = cv2.Sobel(blur, cv2.CV_64F, 1, 0, ksize=3)
+    gy = cv2.Sobel(blur, cv2.CV_64F, 0, 1, ksize=3)
+    mag = np.hypot(gx, gy)
+    return pts, gx, gy, mag, blur
+
+
+def edge_canny_steger(crop, ccx, ccy, r_otsu, scale=1.0, params=None):
+    """Tepi sub-pixel Canny-Steger (Cheng et al. 2025, shaft 3 µm):
+    tiap piksel tepi Canny digeser ke sub-pixel dengan interpolasi
+    parabola pada magnitudo gradien sepanjang arah gradien
+    (puncak gradien = posisi tepi). Kembalikan (mask, points float)
+    atau (None, None) bila titik valid < 90.
+    Diuji 6 Des 2026, 4 foto: di bawah Otsu (MAE Kasa 0,094-0,189
+    vs Otsu 0,059-0,119; lolos 2-7/11 vs 7-10/11) — parabola gradien
+    bias ke luar pada tepi yang lebar/jenuh di foto posisi lama.
+    Tetap disediakan sebagai varian eksperimen (perintah Eril)."""
+    data = _canny_edge_data(crop, ccx, ccy, r_otsu, scale=scale,
+                            params=params)
+    if data is None:
+        return None, None
+    pts, gx, gy, mag, _blur = data
+    gx_p = _bilinear(gx, pts[:, 0], pts[:, 1])
+    gy_p = _bilinear(gy, pts[:, 0], pts[:, 1])
+    gmag = np.hypot(gx_p, gy_p)
+    ok = gmag > 1e-6
+    pts, gx_p, gy_p, gmag = pts[ok], gx_p[ok], gy_p[ok], gmag[ok]
+    if len(pts) < 90:
+        return None, None
+    dx, dy = gx_p / gmag, gy_p / gmag
+    m_minus = _bilinear(mag, pts[:, 0] - dx, pts[:, 1] - dy)
+    m0 = _bilinear(mag, pts[:, 0], pts[:, 1])
+    m_plus = _bilinear(mag, pts[:, 0] + dx, pts[:, 1] + dy)
+    denom = m_minus - 2.0 * m0 + m_plus
+    off = np.zeros(len(pts))
+    neg = denom < 0
+    off[neg] = 0.5 * (m_minus[neg] - m_plus[neg]) / denom[neg]
+    off = np.clip(off, -1.0, 1.0)
+    sub = pts + off[:, None] * np.stack([dx, dy], axis=1)
+    r = np.hypot(sub[:, 0] - ccx, sub[:, 1] - ccy)
+    keep = (r >= 0.5 * r_otsu) & (r <= 1.5 * r_otsu)
+    sub = sub[keep]
+    if len(sub) < 90:
+        return None, None
+    mask, sub_sorted = _mask_from_points(crop.shape, sub, ccx, ccy)
+    pts32 = sub_sorted.reshape(-1, 1, 2).astype(np.float32)
+    return mask, pts32
+
+
+# Grid unit-disk untuk momen Zernike (dihitung per ukuran jendela).
+_ZGRID_CACHE = {}
+
+
+def _zernike_grid(win):
+    """Grid unit-disk untuk jendela win x win (win ganjil).
+    Kembalikan (zx, zy, rho2, r, inside): koordinat x/y dan rho^2
+    untuk piksel DI DALAM disk, r = jari-jari jendela (px),
+    inside = mask boolean win x win. Cache per win."""
+    if win in _ZGRID_CACHE:
+        return _ZGRID_CACHE[win]
+    r = (win - 1) / 2.0
+    ys, xs = np.mgrid[0:win, 0:win]
+    zx = (xs - r) / r
+    zy = (ys - r) / r
+    rho2 = zx ** 2 + zy ** 2
+    inside = rho2 <= 1.0
+    grid = (zx[inside], zy[inside], rho2[inside], r, inside)
+    _ZGRID_CACHE[win] = grid
+    return grid
+
+
+def edge_canny_zernike(crop, ccx, ccy, r_otsu, scale=1.0, params=None):
+    """Tepi sub-pixel Canny-Zernike PENUH (Du et al. 2026, lubang plat
+    +/-0,05 mm; Ghosal & Mehrotra 1993): tiap piksel tepi Canny
+    dihitung momen Zernike A11/A20 pada jendela 7x7 di citra blur.
+    Untuk model tepi tangga: jarak tepi l = S20/|S11| dan sudut normal
+    psi = atan2(Sy, Sx) dengan S11 = sum f*(x - i*y), S20 =
+    sum f*(2*rho^2 - 1) pada disk satuan; titik tepi = pusat jendela
+    + l*R*(cos psi, sin psi), R = 3 px. Kembalikan (mask, points
+    float) atau (None, None) bila titik valid < 90.
+    Diuji 6 Des 2026, 4 foto: setara Otsu di r3/f444 (MAE Kasa
+    0,073-0,081, lolos 9-10/11) dan LEBIH BAIK dari Otsu di foto
+    posisi lama (foto 45: 0,096/9-11 vs Otsu 0,119/7-11; foto 102:
+    0,092/10-11 vs 0,117/7-11) — 4 foto saja, BUKAN vonis; run 600
+    foto yang menentukan. Uji sintetis: tepi tangga di x=50,37
+    terukur 50,55 (bias +0,18 px dari model tangga pada tepi yang
+    di-blur). JANGAN dikacaukan dengan zernike-approx (aproksimasi
+    puncak gradien radial — metode lain, label beda)."""
+    data = _canny_edge_data(crop, ccx, ccy, r_otsu, scale=scale,
+                            params=params)
+    if data is None:
+        return None, None
+    pts, _gx, _gy, _mag, blur = data
+    p = _seg_params(params)
+    win = int(p["zernike_win"])
+    if win % 2 == 0:
+        win += 1
+    win = max(3, win)
+    zx_i, zy_i, zr2_i, zr, inside = _zernike_grid(win)
+    half = win // 2
+    h, w = blur.shape
+    bf = blur.astype(np.float64)
+    out = []
+    for (x0, y0) in pts:
+        xi, yi = int(round(x0)), int(round(y0))
+        if xi < half or yi < half or xi + half >= w or yi + half >= h:
+            continue
+        patch = bf[yi - half:yi + half + 1, xi - half:xi + half + 1]
+        if patch.shape != (win, win):
+            continue
+        pv = patch[inside]
+        if pv.max() - pv.min() < 10.0:
+            continue
+        sx = float(np.sum(pv * zx_i))
+        sy = float(np.sum(pv * zy_i))
+        s20 = float(np.sum(pv * (2.0 * zr2_i - 1.0)))
+        a11 = math.hypot(sx, sy)
+        if a11 <= 1e-9:
+            continue
+        ell = s20 / a11
+        if abs(ell) > 1.0:
+            continue
+        psi = math.atan2(sy, sx)
+        out.append((xi + ell * zr * math.cos(psi),
+                    yi + ell * zr * math.sin(psi)))
+    if len(out) < 90:
+        return None, None
+    sub = np.array(out, dtype=np.float64)
+    r = np.hypot(sub[:, 0] - ccx, sub[:, 1] - ccy)
+    keep = (r >= 0.5 * r_otsu) & (r <= 1.5 * r_otsu)
+    sub = sub[keep]
+    if len(sub) < 90:
+        return None, None
+    mask, sub_sorted = _mask_from_points(crop.shape, sub, ccx, ccy)
+    pts32 = sub_sorted.reshape(-1, 1, 2).astype(np.float32)
+    return mask, pts32
+
+
+def compute_edge(edge, crop, ccx, ccy, r_otsu, scale=1.0, params=None,
+                 d_px_detect=None):
+    """SATU titik panggil untuk semua metode tepi (dipakai measure_hole
+    di sini dan ukur_satu_with_model.py — jangan duplikat dispatch).
+    Kembalikan (mask, points, method_label):
+      - mask: mask biner (atau None); points: kontur OpenCV, atau
+        array float (N,1,2) untuk tepi sub-pixel — atau None bila gagal.
+      - method_label: nama metode; bila metode sub-pixel gagal
+        (mask/points None), label 'otsu (<edge>_fallback)' — kolom
+        varian metode itu DIBIARKAN KOSONG (nilai Otsu sudah ada di
+        kolom otsu; mengisinya akan membuat Otsu terhitung sebagai
+        metode itu)."""
+    p = _seg_params(params)
+    if edge == "otsu":
+        m, c = edge_otsu(crop, scale=scale, params=p)
+        return m, c, "otsu"
+    if edge == "canny":
+        m, c = edge_canny(crop, expected_d_px=d_px_detect, scale=scale,
+                          params=p)
+        return m, c, "canny"
+    if edge == "adaptive":
+        m, c = edge_adaptive(crop, scale=scale, params=p)
+        return m, c, "adaptive"
+    if edge == "clahe-otsu":
+        m, c = edge_clahe_otsu(crop, scale=scale, params=p)
+        return m, c, "clahe-otsu"
+    if edge in SUBPIXEL_EDGES:
+        if r_otsu is None or not np.isfinite(r_otsu):
+            return None, None, ""
+        if edge == "zernike-approx":
+            m, pts = edge_zernike_approx(crop, ccx, ccy, r_otsu)
+        elif edge == "canny-steger":
+            m, pts = edge_canny_steger(crop, ccx, ccy, r_otsu,
+                                       scale=scale, params=p)
+        else:  # canny-zernike
+            m, pts = edge_canny_zernike(crop, ccx, ccy, r_otsu,
+                                        scale=scale, params=p)
+        if m is None:
+            return None, None, "otsu (%s_fallback)" % edge
+        return m, pts, edge
+    raise ValueError("edge tidak dikenal: %s" % edge)
 
 
 # ---------------------------------------------------------------------------
@@ -918,15 +1352,19 @@ def contour_points(contour):
 # SATU LUBANG — ukur semua metrik + semua varian dari satu crop.
 # ---------------------------------------------------------------------------
 def measure_hole(crop, ccx, ccy, gt_mm, mmpp_wplat, mmpp_bottom,
-                 d_px_detect=None):
-    """Kembalikan (row_dict, notes). row_dict berisi metrik citra + 48
+                 d_px_detect=None, seg_params=None, edges=None):
+    """Kembalikan (row_dict, notes). row_dict berisi metrik citra + 70
     kolom varian (d_/err_); sel kosong ("") bila varian gagal. notes =
-    daftar string untuk kolom errors."""
+    daftar string untuk kolom errors. seg_params = dict parameter
+    segmentasi (lihat default_seg_params); edges = daftar metode tepi
+    yang dijalankan (default: semua EDGES)."""
     row = {}
     notes = []
+    p = _seg_params(seg_params)
+    run_edges = list(edges) if edges else list(EDGES)
     # --- metrik citra (butuh r_otsu dari mask Otsu) ---
     try:
-        mask_otsu = segment_hole_mask(crop, scale=1.0)
+        mask_otsu = segment_hole_mask(crop, scale=1.0, params=p)
         if mask_otsu is None:
             raise ValueError("mask Otsu kosong")
         r_otsu = math.sqrt(float(cv2.countNonZero(mask_otsu)) / math.pi)
@@ -943,59 +1381,41 @@ def measure_hole(crop, ccx, ccy, gt_mm, mmpp_wplat, mmpp_bottom,
         mask_otsu = None
         r_otsu = float("nan")
 
-    # --- tepi ---
+    # --- tepi (satu dispatch compute_edge untuk semua metode) ---
+    # Label metode tepi sub-pixel per lubang — terlihat di kolom output
+    # method_<edge>, bukan cuma di notes. Bila ekstraksi sub-pixel gagal
+    # dan jatuh ke Otsu, labelnya HARUS "otsu (<edge>_fallback)" dan
+    # kolom varian metode itu DIBIARKAN KOSONG: nilai dari mask Otsu
+    # sudah ada di kolom varian otsu, dan mengisinya ke kolom metode itu
+    # akan membuat nilai Otsu terhitung sebagai metode itu.
     edges = {}
-    try:
-        m, c = edge_otsu(crop)
-        edges["otsu"] = (m, c)
-        if m is None:
-            notes.append("edge_otsu_failed:tidak_ada_mask")
-    except Exception as exc:  # noqa: BLE001
-        notes.append(f"edge_otsu_failed:{exc}")
-        edges["otsu"] = (None, None)
-    try:
-        m, c = edge_canny(crop, expected_d_px=d_px_detect)
-        edges["canny"] = (m, c)
-        if m is None:
-            notes.append("edge_canny_failed:tidak_ada_kontur_valid")
-    except Exception as exc:  # noqa: BLE001
-        notes.append(f"edge_canny_failed:{exc}")
-        edges["canny"] = (None, None)
-    # Label metode tepi zernike-approx per lubang — terlihat di kolom
-    # output method_zernike_approx, bukan cuma di notes. Bila ekstraksi
-    # zernike-approx gagal dan jatuh ke Otsu, labelnya HARUS
-    # "otsu (zernike_fallback)" dan kolom varian zernike-approx lubang
-    # itu DIBIARKAN KOSONG: nilai dari mask Otsu sudah ada di kolom
-    # varian otsu, dan mengisinya ke kolom zernike-approx akan membuat
-    # nilai Otsu terhitung sebagai zernike-approx.
-    zernike_method = "zernike-approx"
-    try:
-        if mask_otsu is not None and np.isfinite(r_otsu):
-            m, pts = edge_zernike_approx(crop, ccx, ccy, r_otsu)
-        else:
-            m, pts = None, None
-        if m is None:
-            # Fallback ke Otsu: dicatat di notes DAN di kolom metode.
-            # Kolom varian zernike-approx sengaja kosong (lihat atas).
-            m_otsu, c_otsu = edges["otsu"]
-            if m_otsu is not None and c_otsu is not None:
-                notes.append("zernike-approx_fallback_otsu")
-                zernike_method = "otsu (zernike_fallback)"
-            else:
-                notes.append("edge_zernike-approx_failed:tanpa_fallback")
-                zernike_method = ""
-            m, pts = None, None
-        edges["zernike-approx"] = (m, pts)
-    except Exception as exc:  # noqa: BLE001
-        notes.append(f"edge_zernike-approx_failed:{exc}")
-        edges["zernike-approx"] = (None, None)
-        zernike_method = ""
-    row["method_zernike_approx"] = zernike_method
+    for edge in run_edges:
+        if edge not in EDGES:
+            notes.append(f"edge_tidak_dikenal:{edge}")
+            continue
+        try:
+            m, c, label = compute_edge(edge, crop, ccx, ccy, r_otsu,
+                                       scale=1.0, params=p,
+                                       d_px_detect=d_px_detect)
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"edge_{edge}_failed:{exc}")
+            m, c, label = None, None, ""
+        edges[edge] = (m, c)
+        if edge in SUBPIXEL_EDGES:
+            row["method_" + edge.replace("-", "_")] = label
+            if m is None and label.startswith("otsu ("):
+                notes.append(f"{edge}_fallback_otsu")
+            elif m is None:
+                notes.append(f"edge_{edge}_failed:tanpa_fallback")
+        elif m is None:
+            notes.append(f"edge_{edge}_failed:tidak_ada_mask")
 
     # --- fitting x kalibrasi untuk tiap tepi ---
-    for edge in EDGES:
+    for edge in run_edges:
+        if edge not in EDGES:
+            continue
         mask, cont = edges.get(edge, (None, None))
-        pts = cont if edge == "zernike-approx" else contour_points(cont)
+        pts = cont if edge in SUBPIXEL_EDGES else contour_points(cont)
         diameters = {}
         try:
             diameters["mic"] = fit_mic(mask) if mask is not None else None
@@ -1057,7 +1477,8 @@ BASE_COLUMNS = ["photo_file", "focus", "contrast", "saturation", "exposure",
                 # Diagnostik SKOR saja (mengandung GT, BUKAN prediktor):
                 "esf_shift_vs_gt_px", "esf_shift_vs_gt_mm",
                 "esf_width_px", "plateau", "plateau_bright", "dark_level",
-                "edge_contrast", "sat_frac", "method_zernike_approx"]
+                "edge_contrast", "sat_frac", "method_zernike_approx",
+                "method_canny_steger", "method_canny_zernike"]
 VARIANT_COLUMNS = []
 for _edge in EDGES:
     for _fit in FITS:
@@ -1070,7 +1491,8 @@ FIELDNAMES = BASE_COLUMNS + VARIANT_COLUMNS + ["pass_mic_otsu_wplat",
 IMAGE_METRIC_KEYS = ("gray_crop", "r50_px", "esf_shift_vs_gt_px",
                      "esf_shift_vs_gt_mm", "esf_width_px", "plateau",
                      "plateau_bright", "dark_level", "edge_contrast",
-                     "sat_frac", "method_zernike_approx")
+                     "sat_frac", "method_zernike_approx",
+                     "method_canny_steger", "method_canny_zernike")
 
 
 def empty_row(photo_file, settings, gray_frame, lid, resolution="",
@@ -1090,13 +1512,14 @@ def empty_row(photo_file, settings, gray_frame, lid, resolution="",
 
 
 def process_photo(path, crops_dir=None, mmpp_wplat_4k=None,
-                  mmpp_bottom_4k=None):
+                  mmpp_bottom_4k=None, seg_params=None, edges=None):
     """Satu foto -> (rows, n_detected, error_note). Tidak pernah raise:
     kegagalan apa pun menghasilkan 11 baris kosong + catatan errors.
 
     mmpp_wplat_4k / mmpp_bottom_4k: override kalib acuan lebar 4K
     (mis. 0.08162 untuk 4L, dari calib.py); bila None, pakai kalib 10L.
-    """
+    seg_params / edges: teruskan ke measure_hole (parameter segmentasi
+    + subset metode tepi; default = baseline warisan, semua edge)."""
     photo_file = os.path.basename(path)
     settings = parse_filename(photo_file)
     try:
@@ -1202,7 +1625,9 @@ def process_photo(path, crops_dir=None, mmpp_wplat_4k=None,
                 ccx, ccy = cx - x0c, cy - y0c
                 hole_row, notes = measure_hole(crop, ccx, ccy, gt,
                                                mmpp_wplat, mmpp_bottom,
-                                               d_px_detect=d_px_detect)
+                                               d_px_detect=d_px_detect,
+                                               seg_params=seg_params,
+                                               edges=edges)
                 base.update(hole_row)
                 # pass MIC/Otsu/wplat lawan toleransi
                 d_mic = hole_row.get("d_mic_otsu_wplat_mm", "")
@@ -1298,6 +1723,29 @@ def main(argv=None):
     ap.add_argument("--mm-px-bottom", type=float, default=None,
                     help="mm/px kalibrasi bottom (acuan lebar 4K); "
                          "default: 0.11607 (kalib 10L)")
+    ap.add_argument("--blur-k", type=int, default=5,
+                    help="kernel blur baseline (skala 1, default 5; "
+                         "di-scale otomatis: 5 -> 21 di skala 4)")
+    ap.add_argument("--close-k", type=int, default=5,
+                    help="kernel MORPH_CLOSE baseline (skala 1, default 5; "
+                         "di-scale otomatis seperti blur)")
+    ap.add_argument("--blur-type", default="gaussian",
+                    choices=["gaussian", "bilateral"],
+                    help="jenis blur sebelum threshold/tepi (default: "
+                         "gaussian; bilateral = edge-preserving, "
+                         "Cheng et al. 2025)")
+    ap.add_argument("--edge", nargs="+", default=None,
+                    choices=EDGES,
+                    help="metode tepi yang dijalankan (default: semua "
+                         "7: otsu canny zernike-approx adaptive clahe-otsu "
+                         "canny-steger canny-zernike)")
+    ap.add_argument("--adaptive-block", type=int, default=101,
+                    help="blockSize adaptive threshold (ganjil, default "
+                         "101; dijepit ke ukuran crop)")
+    ap.add_argument("--adaptive-c", type=float, default=5,
+                    help="konstanta C adaptive threshold (default 5)")
+    ap.add_argument("--clahe-clip", type=float, default=2.0,
+                    help="clipLimit CLAHE (default 2.0)")
     args = ap.parse_args(argv)
     def _alarm(title, msg):
         if args.alarm and send_alarm is not None:
@@ -1351,6 +1799,16 @@ def main(argv=None):
     print(f"mm/px bottom (acuan 4K) = {base_bottom:.5f}"
           + ("  (override --mm-px-bottom)" if args.mm_px_bottom is not None
              else "  (default 10L)"), flush=True)
+    seg_params = {"blur_k": args.blur_k, "close_k": args.close_k,
+                  "blur_type": args.blur_type,
+                  "adaptive_block": args.adaptive_block,
+                  "adaptive_c": args.adaptive_c,
+                  "clahe_clip": args.clahe_clip}
+    run_edges = list(args.edge) if args.edge else list(EDGES)
+    print(f"segmentasi: blur {args.blur_type} {args.blur_k} | close "
+          f"{args.close_k} | adaptive block {args.adaptive_block} "
+          f"C {args.adaptive_c} | clahe clip {args.clahe_clip} | "
+          f"edge {','.join(run_edges)}", flush=True)
 
     total_rows = 0
     failed_photos = 0
@@ -1361,7 +1819,8 @@ def main(argv=None):
         for idx, path in enumerate(files, start=1):
             try:
                 rows, n_detected, err = process_photo(
-                    path, crops_dir, args.mm_px, args.mm_px_bottom)
+                    path, crops_dir, args.mm_px, args.mm_px_bottom,
+                    seg_params=seg_params, edges=run_edges)
             except Exception as exc:  # noqa: BLE001 — jangan pernah mati
                 rows = [empty_row(os.path.basename(path),
                                   parse_filename(os.path.basename(path)),

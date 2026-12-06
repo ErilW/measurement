@@ -126,7 +126,34 @@ CSV_COLUMNS = ["photo_file", "model", "scale", "hole_id", "d_mm", "gt_mm",
                # baris RINGKASAN saja.
                "d_mm_kasa", "err_mm_kasa", "d_mm_ransac", "err_mm_ransac",
                "bias_kasa", "mae_kasa", "lolos_kasa",
-               "bias_ransac", "mae_ransac", "lolos_ransac"]
+               "bias_ransac", "mae_ransac", "lolos_ransac",
+               # BARU (6 Des 2026): parameter segmentasi/tepi per run
+               # (sweep_segmentasi_sr.py) — supaya satu CSV bisa
+               # menampung banyak config tanpa tertukar.
+               "edge", "blur_type", "blur_k", "close_k",
+               "adaptive_block", "adaptive_c", "clahe_clip"]
+
+
+def _seg_params_from_args(args):
+    """Dict parameter segmentasi dari CLI args (default baseline)."""
+    return {"blur_k": int(getattr(args, "blur_k", 5)),
+            "close_k": int(getattr(args, "close_k", 5)),
+            "blur_type": getattr(args, "blur_type", "gaussian"),
+            "adaptive_block": int(getattr(args, "adaptive_block", 101)),
+            "adaptive_c": float(getattr(args, "adaptive_c", 5)),
+            "clahe_clip": float(getattr(args, "clahe_clip", 2.0))}
+
+
+def _seg_row(edge, seg_params):
+    """Kolom CSV parameter segmentasi untuk satu run."""
+    p = default_seg_params() if seg_params is None else seg_params
+    return {"edge": edge or "otsu",
+            "blur_type": p.get("blur_type", "gaussian"),
+            "blur_k": p.get("blur_k", 5),
+            "close_k": p.get("close_k", 5),
+            "adaptive_block": p.get("adaptive_block", 101),
+            "adaptive_c": p.get("adaptive_c", 5),
+            "clahe_clip": p.get("clahe_clip", 2.0)}
 
 
 # ---------------------------------------------------------------------------
@@ -407,7 +434,8 @@ def measure_hole_mic(image, roi=None, scale=1.0):
 # 14,2962 dgn thr 1,0 px vs 14,2281 dgn thr 4,0 px).
 # ---------------------------------------------------------------------------
 from measure_eda import (fit_kasa, fit_ransac, contour_points,
-                         largest_contour)
+                         largest_contour, fit_mic, compute_edge,
+                         default_seg_params, EDGES, SUBPIXEL_EDGES)
 
 
 # ---------------------------------------------------------------------------
@@ -1217,18 +1245,24 @@ class SRSession:
 # ---------------------------------------------------------------------------
 # Ukur + ringkas
 # ---------------------------------------------------------------------------
-def measure_crops(crops_gray, scale, mmpp):
+def measure_crops(crops_gray, scale, mmpp, edge="otsu", seg_params=None):
     """MIC + Kasa + RANSAC tiap crop + metrik citra per lubang.
     Kembalikan (measured, metrics, fits):
     measured = {lid: (d_mm_atau_None, status)} — MIC (utama, seperti dulu);
     fits = {lid: {"kasa": d_mm_atau_None, "ransac": d_mm_atau_None}}.
-    Mask di-segmentasi SEKALI per crop (segment_hole_mask) lalu dipakai
-    bertiga: MIC dari mask, Kasa/RANSAC dari kontur mask yang sama —
-    tidak ada segmentasi ganda, tidak ada pembatasan pemilihan tepi
-    (semua titik kontur dipakai). Ambang inlier RANSAC di-scale:
-    1,0 px x scale (4,0 px di skala 4) supaya pemilihan tepi tidak
-    jadi lebih ketat dari skala 1. mmpp_eff = mmpp / scale."""
+    Tepi dipakai dari measure_eda.compute_edge (satu sumber — JANGAN
+    duplikat logika segmentasi di sini): edge apa pun di EDGES
+    (otsu/canny/zernike-approx/adaptive/clahe-otsu/canny-steger/
+    canny-zernike) + parameter segmentasi seg_params. Mask dihitung
+    SEKALI per crop untuk tepi itu, lalu dipakai bertiga: MIC dari
+    mask, Kasa/RANSAC dari titik tepi yang sama — tidak ada
+    pembatasan pemilihan tepi (semua titik dipakai). Ambang inlier
+    RANSAC di-scale: 1,0 px x scale (4,0 px di skala 4) supaya
+    pemilihan tepi tidak jadi lebih ketat dari skala 1. mmpp_eff =
+    mmpp / scale. Untuk tepi sub-pixel, r_otsu diambil dari mask
+    Otsu crop itu (pusat lubang = centroid mask Otsu)."""
     mmpp_eff = mmpp / float(scale)
+    p = default_seg_params() if seg_params is None else seg_params
     res = {}
     metrics = {}
     fits = {}
@@ -1242,34 +1276,59 @@ def measure_crops(crops_gray, scale, mmpp):
         try:
             gray = (cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
                     if crop.ndim == 3 else crop)
-            mask = segment_hole_mask(gray, scale=float(scale))
+            h, w = gray.shape[:2]
+            # Mask Otsu dulu: jari-jari acuan + pusat lubang untuk
+            # tepi sub-pixel (dan untuk edge == "otsu" langsung dipakai).
+            mask_o, cont_o, _lbl = compute_edge(
+                "otsu", gray, w / 2.0, h / 2.0, None,
+                scale=float(scale), params=p)
+            if mask_o is None:
+                res[lid] = (None,
+                            "mic-gagal: Hole silhouette not found in ROI.")
+                metrics[lid] = {}
+                fits[lid] = {"kasa": None, "ransac": None}
+                continue
+            r_otsu = math.sqrt(float(cv2.countNonZero(mask_o)) / math.pi)
+            mm = cv2.moments(mask_o)
+            if mm["m00"] > 0:
+                ccx, ccy = mm["m10"] / mm["m00"], mm["m01"] / mm["m00"]
+            else:
+                ccx, ccy = w / 2.0, h / 2.0
+            if edge == "otsu":
+                mask, cont = mask_o, cont_o
+                pts = contour_points(cont) if cont is not None else None
+            else:
+                d_px_detect = float(min(h, w)) / CROP_FACTOR
+                mask, cont, _lbl = compute_edge(
+                    edge, gray, ccx, ccy, r_otsu, scale=float(scale),
+                    params=p, d_px_detect=d_px_detect)
+                if mask is None and cont is None:
+                    res[lid] = (None, f"edge-{edge}-gagal")
+                    metrics[lid] = {}
+                    fits[lid] = {"kasa": None, "ransac": None}
+                    continue
+                pts = (cont if edge in SUBPIXEL_EDGES
+                       else contour_points(cont))
         except Exception as exc:  # noqa: BLE001
             res[lid] = (None, f"segmentasi-error: {exc}")
             metrics[lid] = {}
             fits[lid] = {"kasa": None, "ransac": None}
             continue
-        if mask is None:
-            res[lid] = (None, "mic-gagal: Hole silhouette not found in ROI.")
-            metrics[lid] = {}
-            fits[lid] = {"kasa": None, "ransac": None}
-            continue
-        # MIC dari mask.
-        mic = None
+        # MIC dari mask (fit_mic -> diameter px).
+        d_mic = None
         mic_err = None
         try:
-            mic = maximum_inscribed_circle(mask)
+            d_mic = fit_mic(mask)
         except Exception as exc:  # noqa: BLE001
             mic_err = f"mic-error: {exc}"
-        if mic is not None:
-            res[lid] = (float(2.0 * mic[2]) * mmpp_eff, "ok")
+        if d_mic is not None and math.isfinite(d_mic) and d_mic > 0:
+            res[lid] = (float(d_mic) * mmpp_eff, "ok")
         else:
             res[lid] = (None, mic_err or
                         "mic-gagal: MIC computation failed.")
-        # Kasa + RANSAC dari kontur mask yang sama.
+        # Kasa + RANSAC dari titik tepi yang sama.
         d_kasa = d_ransac = None
         try:
-            cont = largest_contour(mask)
-            pts = contour_points(cont)
             if pts is not None and len(pts) >= 3:
                 d = fit_kasa(pts)
                 if d is not None and math.isfinite(d) and d > 0:
@@ -1408,7 +1467,8 @@ def _metric_row(metrics, lid):
 
 def append_csv(csv_path, photo_file, model, scale, measured, summ,
                lolos_raw, seconds, status="ok", catatan="", res=None,
-               metrics=None, fits=None, summ_fits=None):
+               metrics=None, fits=None, summ_fits=None, edge="otsu",
+               seg_params=None):
     """Tulis 11 baris detail + 1 baris ringkasan (append; header hanya
     bila file baru/kosong). Resource (CPU/GPU/RAM) dicatat di baris
     RINGKASAN saja; baris per lubang dikosongkan. Metrik citra per
@@ -1416,7 +1476,8 @@ def append_csv(csv_path, photo_file, model, scale, measured, summ,
     (d_mm) dan summ_fits = {fit: {bias, mae, lolos}} ditulis ke kolom
     d_mm_kasa/err_mm_kasa/d_mm_ransac/err_mm_ransac (per lubang) dan
     bias_kasa/mae_kasa/lolos_kasa/bias_ransac/mae_ransac/lolos_ransac
-    (baris RINGKASAN)."""
+    (baris RINGKASAN). edge/seg_params dicatat di kolom edge_* tiap
+    baris supaya config tidak tertukar."""
     need_header = (not os.path.isfile(csv_path)
                    or os.path.getsize(csv_path) == 0)
     delta = (summ["lolos"] - lolos_raw
@@ -1425,6 +1486,7 @@ def append_csv(csv_path, photo_file, model, scale, measured, summ,
     res = res or {}
     fits = fits or {}
     summ_fits = summ_fits or {}
+    seg = _seg_row(edge, seg_params)
     with open(csv_path, "a", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
         if need_header:
@@ -1446,7 +1508,7 @@ def append_csv(csv_path, photo_file, model, scale, measured, summ,
                             "gpu_mem_total_MB": "", "gpu_util_pct": "",
                             "cpu_pct": "", "ram_used_MB": "",
                             "ram_total_MB": "", "proc_rss_MB": "",
-                            **mrow, **frow})
+                            **mrow, **frow, **seg})
             else:
                 err = d_mm - gt
                 w.writerow({"photo_file": photo_file, "model": model,
@@ -1462,7 +1524,7 @@ def append_csv(csv_path, photo_file, model, scale, measured, summ,
                             "gpu_mem_total_MB": "", "gpu_util_pct": "",
                             "cpu_pct": "", "ram_used_MB": "",
                             "ram_total_MB": "", "proc_rss_MB": "",
-                            **mrow, **frow})
+                            **mrow, **frow, **seg})
         sf = {f: summ_fits.get(f, {}) for f in ("kasa", "ransac")}
         w.writerow({"photo_file": photo_file, "model": model, "scale": scale,
                     "hole_id": "RINGKASAN", "d_mm": "", "gt_mm": "",
@@ -1486,7 +1548,8 @@ def append_csv(csv_path, photo_file, model, scale, measured, summ,
                     "lolos_kasa": sf["kasa"].get("lolos", ""),
                     "bias_ransac": _fmt(sf["ransac"].get("bias")),
                     "mae_ransac": _fmt(sf["ransac"].get("mae")),
-                    "lolos_ransac": sf["ransac"].get("lolos", "")})
+                    "lolos_ransac": sf["ransac"].get("lolos", ""),
+                    **seg})
 
 
 def _fit_row(fits, lid, gt):
@@ -1502,11 +1565,12 @@ def _fit_row(fits, lid, gt):
 
 
 def append_skip_row(csv_path, photo_file, model, reason, seconds=0.0,
-                    res=None):
+                    res=None, edge="otsu", seg_params=None):
     """Satu baris ringkasan untuk model yang di-skip."""
     need_header = (not os.path.isfile(csv_path)
                    or os.path.getsize(csv_path) == 0)
     res = res or {}
+    seg = _seg_row(edge, seg_params)
     with open(csv_path, "a", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
         if need_header:
@@ -1524,22 +1588,30 @@ def append_skip_row(csv_path, photo_file, model, reason, seconds=0.0,
                     "cpu_pct": _res_str(res, "cpu_pct"),
                     "ram_used_MB": _res_str(res, "ram_used_MB"),
                     "ram_total_MB": _res_str(res, "ram_total_MB"),
-                    "proc_rss_MB": _res_str(res, "proc_rss_MB")})
+                    "proc_rss_MB": _res_str(res, "proc_rss_MB"),
+                    **seg})
 
 
 # ---------------------------------------------------------------------------
 # MODE BATCH — banyak foto, bobot dimuat SEKALI
 # ---------------------------------------------------------------------------
-def _save_sr_crops(save_dir, photo_file, model, up_gray):
-    """Simpan crop hasil SR (x4, gray) sebagai JPG buat inspeksi visual.
-    Nama: <foto>__<lubang>_<model>.jpg. Dipakai --save-sr-dir."""
+def _save_sr_crops(save_dir, photo_file, model, up_gray, fmt="jpg"):
+    """Simpan crop hasil SR (x4, gray) buat inspeksi visual / ukur
+    ulang tanpa upscale lagi. Nama: <foto>__<lubang>_<model>.<fmt>.
+    fmt jpg (default, kualitas 92 — buat inspeksi visual) atau png
+    (lossless — buat ukur ulang dari crop tersimpan, mis. mode
+    --saved-sr-dir). Dipakai --save-sr-dir."""
     if not save_dir or not up_gray:
         return
     os.makedirs(save_dir, exist_ok=True)
     base = os.path.splitext(photo_file)[0]
+    fmt = (fmt or "jpg").lower()
     for lid, g in up_gray.items():
-        p = os.path.join(save_dir, f"{base}__{lid}_{model}.jpg")
-        cv2.imwrite(p, g, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        p = os.path.join(save_dir, f"{base}__{lid}_{model}.{fmt}")
+        if fmt == "png":
+            cv2.imwrite(p, g)
+        else:
+            cv2.imwrite(p, g, [cv2.IMWRITE_JPEG_QUALITY, 92])
 
 
 def _collect_batch_photos(args):
@@ -1625,6 +1697,15 @@ def run_batch(args, _alarm):
     # dibandingkan dengan baseline di CSV yang sama.
     if "raw" not in wanted:
         wanted = ["raw"] + wanted
+    # Metode tepi + parameter segmentasi untuk run ini (diteruskan ke
+    # semua measure_crops; default = Otsu baseline warisan).
+    edge = getattr(args, "edge", "otsu") or "otsu"
+    seg_params = _seg_params_from_args(args)
+    print(f"tepi: {edge} | blur {seg_params['blur_type']} "
+          f"{seg_params['blur_k']} | close {seg_params['close_k']} | "
+          f"adaptive block {seg_params['adaptive_block']} "
+          f"C {seg_params['adaptive_c']} | clahe clip "
+          f"{seg_params['clahe_clip']}")
     photos = _collect_batch_photos(args)
     if not photos:
         print("Tidak ada foto: periksa --input-dir / --list / --photo-dir.")
@@ -1728,29 +1809,34 @@ def run_batch(args, _alarm):
         for photo_path, photo_file, mmpp, crops, need in staged:
             t_p = time.time()
             if "raw" in need:
-                measured, metrics, fits = measure_crops(crops, 1.0, mmpp)
+                measured, metrics, fits = measure_crops(
+                    crops, 1.0, mmpp, edge=edge, seg_params=seg_params)
                 summ = summarize(measured)
                 summ_fits = summarize_fits(fits)
                 lolos_raw[photo_file] = summ["lolos"]
                 res_raw = resource_snapshot()
                 append_csv(out_csv, photo_file, "raw", 1, measured, summ,
                            None, round(time.time() - t_p, 1), res=res_raw,
-                           metrics=metrics, fits=fits, summ_fits=summ_fits)
+                           metrics=metrics, fits=fits, summ_fits=summ_fits,
+                           edge=edge, seg_params=seg_params)
             if "bicubic" in need:
                 up = {lid: cv2.resize(g, None, fx=SR_SCALE, fy=SR_SCALE,
                                       interpolation=cv2.INTER_CUBIC)
                       for lid, g in crops.items()}
                 measured_b, metrics_b, fits_b = measure_crops(
-                    up, float(SR_SCALE), mmpp)
+                    up, float(SR_SCALE), mmpp, edge=edge,
+                    seg_params=seg_params)
                 summ_b = summarize(measured_b)
                 summ_fits_b = summarize_fits(fits_b)
                 append_csv(out_csv, photo_file, "bicubic", SR_SCALE,
                            measured_b, summ_b, lolos_raw.get(photo_file),
                            round(time.time() - t_p, 1),
                            res=resource_snapshot(), metrics=metrics_b,
-                           fits=fits_b, summ_fits=summ_fits_b)
+                           fits=fits_b, summ_fits=summ_fits_b, edge=edge,
+                           seg_params=seg_params)
                 _save_sr_crops(getattr(args, "save_sr_dir", None),
-                               photo_file, "bicubic", up)
+                               photo_file, "bicubic", up,
+                               getattr(args, "save_sr_format", "jpg"))
                 del up
             for m in sessions:
                 if m in need:
@@ -1764,7 +1850,8 @@ def run_batch(args, _alarm):
                 print(f"[{m}] dilewati: {sess.load_error}")
                 for photo_file, _c in sr_crops[m]:
                     append_skip_row(out_csv, photo_file, m, sess.load_error,
-                                    0.0, res=resource_snapshot())
+                                    0.0, res=resource_snapshot(), edge=edge,
+                                    seg_params=seg_params)
                     n_skip += 1
                 continue
             print(f"[{m}] upscale {len(sr_crops[m])} foto via {sess.via} ...")
@@ -1778,21 +1865,25 @@ def run_batch(args, _alarm):
                     print(f"  {photo_file}: {m} gagal ({info})")
                     append_skip_row(out_csv, photo_file, m, info,
                                     round(time.time() - t_p, 1),
-                                    res=resource_snapshot())
+                                    res=resource_snapshot(), edge=edge,
+                                    seg_params=seg_params)
                     n_fail += 1
                     continue
                 measured, metrics, fits = measure_crops(
-                    up_gray, float(SR_SCALE), mmpp)
+                    up_gray, float(SR_SCALE), mmpp, edge=edge,
+                    seg_params=seg_params)
                 summ = summarize(measured)
                 summ_fits = summarize_fits(fits)
                 append_csv(out_csv, photo_file, m, SR_SCALE, measured, summ,
                            lolos_raw.get(photo_file),
                            round(time.time() - t_p, 1),
                            res=resource_snapshot(), metrics=metrics,
-                           fits=fits, summ_fits=summ_fits)
+                           fits=fits, summ_fits=summ_fits, edge=edge,
+                           seg_params=seg_params)
                 # Simpan crop SR buat inspeksi visual (--save-sr-dir).
                 _save_sr_crops(getattr(args, "save_sr_dir", None),
-                               photo_file, m, up_gray)
+                               photo_file, m, up_gray,
+                               getattr(args, "save_sr_format", "jpg"))
                 n_ok += 1
             del up_map
         # Bebaskan RAM chunk ini sebelum chunk berikut (anti OOM).
@@ -1815,6 +1906,157 @@ def run_batch(args, _alarm):
            f"{len(photos)} foto, {dt / 60:.1f} menit. CSV: {out_csv}")
     return 0
 
+
+
+def run_measure_saved(args, _alarm):
+    """MODE UKUR-ULANG (--saved-sr-dir): ukur RAW/Bicubic/SR dari crop
+    SR yang SUDAH tersimpan (PNG, dari run --save-sr-dir
+    --save-sr-format png) — TANPA upscale ulang, tanpa GPU, cepat.
+    Dipakai sweep_segmentasi_sr.py: upscale mahal (EDSR/HAT/GAN)
+    cuma sekali untuk semua config segmentasi; tiap config tinggal
+    ukur ulang dari crop tersimpan. RAW/Bicubic dihitung dari foto
+    (deteksi + crop ulang, cepat, CPU). Crop SR yang hilang untuk
+    satu foto-model -> baris skip (bukan gagal total)."""
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    model = "realesrgan" if args.model == "real-esrgan" else args.model
+    wanted = MODELS_ALL if model == "all" else [model]
+    if "raw" not in wanted:
+        wanted = ["raw"] + wanted
+    edge = getattr(args, "edge", "otsu") or "otsu"
+    seg_params = _seg_params_from_args(args)
+    saved_dir = args.saved_sr_dir
+    print(f"UKUR-ULANG dari crop tersimpan: {saved_dir}")
+    print(f"tepi: {edge} | blur {seg_params['blur_type']} "
+          f"{seg_params['blur_k']} | close {seg_params['close_k']} | "
+          f"adaptive block {seg_params['adaptive_block']} "
+          f"C {seg_params['adaptive_c']} | clahe clip "
+          f"{seg_params['clahe_clip']}")
+    photos = _collect_batch_photos(args)
+    if not photos:
+        print("Tidak ada foto: periksa --input-dir / --list / --photo-dir.")
+        return 2
+    n_total = len(photos)
+    if args.sample is not None:
+        import random
+        rng = random.Random(args.seed)
+        if args.sample < n_total:
+            photos = rng.sample(photos, args.sample)
+            print(f"--sample: {args.sample} foto acak dari {n_total} "
+                  f"(seed {args.seed}).")
+    out_csv = args.output
+    if not out_csv:
+        tag = os.path.splitext(os.path.basename(
+            args.list or args.input_dir or "batch"))[0]
+        out_csv = os.path.join(os.getcwd(), f"hasil_saved_{edge}_{tag}.csv")
+    done, lolos_raw_csv = _done_in_csv(out_csv) if args.resume else (set(), {})
+    if args.resume and done:
+        print(f"--resume: {len(done)} baris foto-model sudah ada di CSV, "
+              "dilewati.")
+    print(f"UKUR-ULANG: {len(photos)} foto, model={wanted}, output={out_csv}")
+    t0 = time.time()
+    lolos_raw = dict(lolos_raw_csv)
+    n_ok = n_fail = n_skip = 0
+    for i, photo_path in enumerate(photos, 1):
+        photo_file = os.path.basename(photo_path)
+        need = [m for m in wanted if (photo_file, m) not in done]
+        if not need:
+            n_skip += 1
+            continue
+        img = cv2.imread(photo_path)
+        if img is None:
+            print(f"[{i}/{len(photos)}] {photo_file}: GAGAL baca — dilewati")
+            n_fail += 1
+            continue
+        h, w = img.shape[:2]
+        if args.mm_px is not None:
+            mmpp = args.mm_px / (w / 3840.0)
+        else:
+            mmpp = MMPP_W_PLAT_4K / (w / 3840.0)
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        try:
+            holes, orient, det_info = detect_and_match(img)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[{i}/{len(photos)}] {photo_file}: deteksi gagal "
+                  f"({exc}) — dilewati")
+            n_fail += 1
+            continue
+        crops = extract_crops(gray, holes)
+        if len(crops) != 11:
+            print(f"[{i}/{len(photos)}] {photo_file}: crop tidak lengkap "
+                  f"({len(crops)}/11) — dilewati")
+            n_fail += 1
+            continue
+        stem = os.path.splitext(photo_file)[0]
+        t_p = time.time()
+        if "raw" in need:
+            measured, metrics, fits = measure_crops(
+                crops, 1.0, mmpp, edge=edge, seg_params=seg_params)
+            summ = summarize(measured)
+            summ_fits = summarize_fits(fits)
+            lolos_raw[photo_file] = summ["lolos"]
+            append_csv(out_csv, photo_file, "raw", 1, measured, summ,
+                       None, round(time.time() - t_p, 1),
+                       res=resource_snapshot(), metrics=metrics, fits=fits,
+                       summ_fits=summ_fits, edge=edge, seg_params=seg_params)
+        if "bicubic" in need:
+            up = {lid: cv2.resize(g, None, fx=SR_SCALE, fy=SR_SCALE,
+                                  interpolation=cv2.INTER_CUBIC)
+                  for lid, g in crops.items()}
+            measured_b, metrics_b, fits_b = measure_crops(
+                up, float(SR_SCALE), mmpp, edge=edge, seg_params=seg_params)
+            summ_b = summarize(measured_b)
+            summ_fits_b = summarize_fits(fits_b)
+            append_csv(out_csv, photo_file, "bicubic", SR_SCALE,
+                       measured_b, summ_b, lolos_raw.get(photo_file),
+                       round(time.time() - t_p, 1),
+                       res=resource_snapshot(), metrics=metrics_b,
+                       fits=fits_b, summ_fits=summ_fits_b, edge=edge,
+                       seg_params=seg_params)
+            del up
+        for m in ("edsr", "hat", "realesrgan"):
+            if m not in need:
+                continue
+            up_gray = {}
+            missing = []
+            for lid in LIDS:
+                p = os.path.join(saved_dir, f"{stem}__{lid}_{m}.png")
+                g = cv2.imread(p, cv2.IMREAD_GRAYSCALE)
+                if g is None:
+                    missing.append(lid)
+                else:
+                    up_gray[lid] = g
+            if missing:
+                append_skip_row(out_csv, photo_file, m,
+                                f"crop SR tersimpan hilang: {missing}",
+                                round(time.time() - t_p, 1),
+                                res=resource_snapshot(), edge=edge,
+                                seg_params=seg_params)
+                n_fail += 1
+                continue
+            measured, metrics, fits = measure_crops(
+                up_gray, float(SR_SCALE), mmpp, edge=edge,
+                seg_params=seg_params)
+            summ = summarize(measured)
+            summ_fits = summarize_fits(fits)
+            append_csv(out_csv, photo_file, m, SR_SCALE, measured, summ,
+                       lolos_raw.get(photo_file),
+                       round(time.time() - t_p, 1),
+                       res=resource_snapshot(), metrics=metrics,
+                       fits=fits, summ_fits=summ_fits, edge=edge,
+                       seg_params=seg_params)
+            n_ok += 1
+        if i % 50 == 0 or i == len(photos):
+            print(f"[{i}/{len(photos)}] OK {n_ok}, gagal {n_fail}, "
+                  f"skip {n_skip}", flush=True)
+    dt = time.time() - t0
+    print(f"\n===== UKUR-ULANG SELESAI — {len(photos)} foto, "
+          f"{dt / 60:.1f} menit =====")
+    print(f"SR berhasil: {n_ok} foto-model, gagal: {n_fail}, "
+          f"skip: {n_skip}")
+    print(f"CSV: {out_csv}")
+    _alarm("Ukur-ulang selesai",
+           f"{len(photos)} foto, {dt / 60:.1f} menit. CSV: {out_csv}")
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -1917,11 +2159,45 @@ def main():
                          "foto ini, mis. 0.08162 untuk 4L (dari calib.py); "
                          "default: otomatis dari lebar gambar dengan "
                          "kalib 10L 0.11592")
+    ap.add_argument("--edge", default="otsu", choices=EDGES,
+                    help="metode tepi untuk SEMUA pengukuran (default: "
+                         "otsu; pilih satu per run — driver sweep "
+                         "segmentasi mengulang per config)")
+    ap.add_argument("--blur-k", type=int, default=5,
+                    help="kernel blur baseline (skala 1, default 5; "
+                         "di-scale otomatis: 5 -> 21 di skala 4)")
+    ap.add_argument("--close-k", type=int, default=5,
+                    help="kernel MORPH_CLOSE baseline (skala 1, default 5)")
+    ap.add_argument("--blur-type", default="gaussian",
+                    choices=["gaussian", "bilateral"],
+                    help="jenis blur sebelum threshold/tepi (default: "
+                         "gaussian)")
+    ap.add_argument("--adaptive-block", type=int, default=101,
+                    help="blockSize adaptive threshold (default 101)")
+    ap.add_argument("--adaptive-c", type=float, default=5,
+                    help="konstanta C adaptive threshold (default 5)")
+    ap.add_argument("--clahe-clip", type=float, default=2.0,
+                    help="clipLimit CLAHE (default 2.0)")
+    ap.add_argument("--save-sr-format", default="jpg",
+                    choices=["jpg", "png"],
+                    help="format crop SR yang disimpan --save-sr-dir "
+                         "(default jpg buat inspeksi visual; png lossless "
+                         "buat ukur ulang --saved-sr-dir)")
+    ap.add_argument("--saved-sr-dir", default=None,
+                    help="MODE UKUR-ULANG: folder crop SR tersimpan "
+                         "(PNG, dari run --save-sr-dir --save-sr-format "
+                         "png) — ukur RAW/Bicubic/SR dari crop tersimpan "
+                         "TANPA upscale ulang (cepat, tanpa GPU). "
+                         "Dipakai sweep_segmentasi_sr.py supaya upscale "
+                         "mahal cuma sekali untuk semua config segmentasi.")
     args = ap.parse_args()
     def _alarm(title, msg):
         if args.alarm and send_alarm is not None:
             send_alarm(title, msg)
 
+    # --- mode ukur-ulang dari crop SR tersimpan (tanpa GPU) ---
+    if args.saved_sr_dir and (args.input_dir or args.list):
+        return run_measure_saved(args, _alarm)
     # --- mode batch: bobot dimuat sekali untuk semua foto ---
     if args.input_dir or args.list:
         return run_batch(args, _alarm)
@@ -1935,6 +2211,10 @@ def main():
 
     model = "realesrgan" if args.model == "real-esrgan" else args.model
     wanted = MODELS_ALL if model == "all" else [model]
+    edge = getattr(args, "edge", "otsu") or "otsu"
+    seg_params = _seg_params_from_args(args)
+    print(f"tepi: {edge} | blur {seg_params['blur_type']} "
+          f"{seg_params['blur_k']} | close {seg_params['close_k']}")
     photo_path = args.input
     photo_file = os.path.basename(photo_path)
     stem = os.path.splitext(photo_file)[0]
@@ -2001,7 +2281,8 @@ def main():
             t_m = time.time()
             try:
                 if m == "raw":
-                    measured, metrics, fits = measure_crops(crops, 1.0, mmpp)
+                    measured, metrics, fits = measure_crops(
+                        crops, 1.0, mmpp, edge=edge, seg_params=seg_params)
                     summ = summarize(measured)
                     summ_fits = summarize_fits(fits)
                     lolos_raw = summ["lolos"]
@@ -2012,7 +2293,8 @@ def main():
                     append_csv(out_csv, photo_file, m, 1, measured, summ,
                                None, round(time.time() - t_m, 1),
                                res=res_m, metrics=metrics, fits=fits,
-                               summ_fits=summ_fits)
+                               summ_fits=summ_fits, edge=edge,
+                               seg_params=seg_params)
                     results[m] = (measured, summ)
                 elif m == "bicubic":
                     try:
@@ -2025,10 +2307,12 @@ def main():
                         res_m = resource_snapshot()
                         append_skip_row(
                             out_csv, photo_file, m, f"bicubic gagal: {exc}",
-                            round(time.time() - t_m, 1), res=res_m)
+                            round(time.time() - t_m, 1), res=res_m,
+                            edge=edge, seg_params=seg_params)
                         continue
                     measured, metrics, fits = measure_crops(
-                        up, float(SR_SCALE), mmpp)
+                        up, float(SR_SCALE), mmpp, edge=edge,
+                        seg_params=seg_params)
                     summ = summarize(measured)
                     summ_fits = summarize_fits(fits)
                     print_model_table(photo_file, m, measured, summ,
@@ -2038,8 +2322,10 @@ def main():
                     append_csv(out_csv, photo_file, m, SR_SCALE, measured,
                                summ, lolos_raw, round(time.time() - t_m, 1),
                                res=res_m, metrics=metrics, fits=fits,
-                               summ_fits=summ_fits)
-                    _save_sr_crops(args.save_sr_dir, photo_file, m, up)
+                               summ_fits=summ_fits, edge=edge,
+                               seg_params=seg_params)
+                    _save_sr_crops(args.save_sr_dir, photo_file, m, up,
+                                   getattr(args, "save_sr_format", "jpg"))
                     results[m] = (measured, summ)
                 else:
                     up_gray, info = upscale_model(
@@ -2050,11 +2336,13 @@ def main():
                         res_m = resource_snapshot()
                         append_skip_row(out_csv, photo_file, m, info,
                                         round(time.time() - t_m, 1),
-                                        res=res_m)
+                                        res=res_m, edge=edge,
+                                        seg_params=seg_params)
                         continue
                     print(f"\n[{m.upper()} via {info}]")
                     measured, metrics, fits = measure_crops(
-                        up_gray, float(SR_SCALE), mmpp)
+                        up_gray, float(SR_SCALE), mmpp, edge=edge,
+                        seg_params=seg_params)
                     summ = summarize(measured)
                     summ_fits = summarize_fits(fits)
                     print_model_table(photo_file, m, measured, summ,
@@ -2064,8 +2352,10 @@ def main():
                     append_csv(out_csv, photo_file, m, SR_SCALE, measured,
                                summ, lolos_raw, round(time.time() - t_m, 1),
                                res=res_m, metrics=metrics, fits=fits,
-                               summ_fits=summ_fits)
-                    _save_sr_crops(args.save_sr_dir, photo_file, m, up_gray)
+                               summ_fits=summ_fits, edge=edge,
+                               seg_params=seg_params)
+                    _save_sr_crops(args.save_sr_dir, photo_file, m, up_gray,
+                                   getattr(args, "save_sr_format", "jpg"))
                     results[m] = (measured, summ)
             except Exception as exc:  # noqa: BLE001
                 print(f"\n=== {m.upper()} GAGAL (tidak menghentikan run): "
@@ -2073,7 +2363,8 @@ def main():
                 res_m = resource_snapshot()
                 append_skip_row(out_csv, photo_file, m,
                                 f"gagal: {type(exc).__name__}: {exc}",
-                                round(time.time() - t_m, 1), res=res_m)
+                                round(time.time() - t_m, 1), res=res_m,
+                                edge=edge, seg_params=seg_params)
                 continue
     finally:
         if not args.keep_work:
