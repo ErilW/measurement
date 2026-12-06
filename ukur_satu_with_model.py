@@ -117,7 +117,16 @@ CSV_COLUMNS = ["photo_file", "model", "scale", "hole_id", "d_mm", "gt_mm",
                # L01 tertarik ke dalam, MIC (inscribed circle) ikut
                # mengecil. Metrik ini yang menjelaskan kenapa L01
                # gagal sementara L06 (plateau drop mirip) lolos.
-               "r50_spread_px", "r50_spread_mm"]
+               "r50_spread_px", "r50_spread_mm",
+               # BARU (6 Des 2026): fit Kasa + RANSAC per lubang.
+               # Alasan (Eril): "kita ga tau raw and sr sama ga
+               # pemilihan tepi nya works best" — jadi SEMUA fit
+               # diukur berdampingan, tidak ada yang dibatasi atau
+               # dipilih duluan. Kolom lolos_*/mae_*/bias_* diisi di
+               # baris RINGKASAN saja.
+               "d_mm_kasa", "err_mm_kasa", "d_mm_ransac", "err_mm_ransac",
+               "bias_kasa", "mae_kasa", "lolos_kasa",
+               "bias_ransac", "mae_ransac", "lolos_ransac"]
 
 
 # ---------------------------------------------------------------------------
@@ -384,6 +393,115 @@ def measure_hole_mic(image, roi=None, scale=1.0):
     cx, cy, radius = result
     return {"center_x": float(rx + cx), "center_y": float(ry + cy),
             "radius_px": float(radius), "diameter_px": float(2.0 * radius)}
+
+
+# ---------------------------------------------------------------------------
+# FIT TAMBAHAN — Kasa + RANSAC (6 Des 2026, perintah Eril: "kenapa ga
+# pakai ransac juga di sr?"). Disalin verbatim dari measure_eda.py
+# (fit_kasa / fit_ransac / _circle_3pts / contour_points / largest_contour)
+# supaya angka SR bisa dibandingkan langsung dengan angka sweep v2.
+# TIDAK ADA pembatasan pemilihan tepi: semua titik kontur dipakai;
+# RANSAC memakai inlier band yang DI-SCALE dengan skala gambar
+# (1,0 px di skala 1 = 4,0 px di skala 4) — ambang yang tidak di-scale
+# terbukti terlalu ketat (verifikasi_fit_sr.py: L01 RANSAC skala 4
+# 14,2962 dgn thr 1,0 px vs 14,2281 dgn thr 4,0 px).
+# ---------------------------------------------------------------------------
+def largest_contour(mask):
+    """Kontur terluas dari sebuah mask; None bila tidak ada."""
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
+                                   cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    return max(contours, key=cv2.contourArea)
+
+
+def contour_points(contour):
+    """Kontur OpenCV -> array titik (N, 2) float32 untuk Kasa/RANSAC."""
+    if contour is None:
+        return None
+    return np.asarray(contour, dtype=np.float32).reshape(-1, 2)
+
+
+def fit_kasa(points):
+    """Kasa: fitting lingkaran ALJABAR (Kasa algebraic LS) x^2+y^2+Dx+Ey+F=0
+    pada titik tepi. Ini BUKAN least-squares geometris (jarak tegak lurus);
+    labelnya "kasa", bukan "ls", supaya tidak disangka geometris."""
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    if len(pts) < 3:
+        return None
+    x, y = pts[:, 0], pts[:, 1]
+    a = np.column_stack([x, y, np.ones_like(x)])
+    b = -(x ** 2 + y ** 2)
+    sol, *_ = np.linalg.lstsq(a, b, rcond=None)
+    d, e, f = (float(v) for v in sol)
+    r2 = (d * d + e * e) / 4.0 - f
+    if not np.isfinite(r2) or r2 <= 0:
+        return None
+    return 2.0 * float(math.sqrt(r2))
+
+
+def _circle_3pts(p1, p2, p3):
+    """Lingkaran lewat 3 titik (circumcircle). Kembalikan (cx, cy, r)
+    atau None bila titik hampir segaris."""
+    (x1, y1), (x2, y2), (x3, y3) = p1, p2, p3
+    d = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
+    if abs(d) < 1e-9:
+        return None
+    ux = ((x1 ** 2 + y1 ** 2) * (y2 - y3) +
+          (x2 ** 2 + y2 ** 2) * (y3 - y1) +
+          (x3 ** 2 + y3 ** 2) * (y1 - y2)) / d
+    uy = ((x1 ** 2 + y1 ** 2) * (x3 - x2) +
+          (x2 ** 2 + y2 ** 2) * (x1 - x3) +
+          (x3 ** 2 + y3 ** 2) * (x2 - x1)) / d
+    r = float(math.hypot(x1 - ux, y1 - uy))
+    return float(ux), float(uy), r
+
+
+def fit_ransac(points, n_iter=200, thresh_px=1.0, seed=0):
+    """RANSAC circle fit (3-point / circumcircle + refit Kasa).
+
+    Acak triplet titik tepi, fit lingkaran lewat ketiganya, hitung
+    berapa titik tepi yang cocok (inlier: jarak ke lingkaran <=
+    thresh_px). Ulangi n_iter kali, ambil lingkaran dengan inlier
+    terbanyak, lalu refit Kasa pakai inlier-nya saja supaya akurat.
+    Deterministik: seed tetap (0) supaya foto yang sama selalu memberi
+    hasil yang sama. Kembalikan diameter_px atau None bila gagal."""
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    n = len(pts)
+    if n < 3:
+        return None
+    rng = np.random.default_rng(seed)
+    cen = pts.mean(axis=0)
+    r_med = float(np.median(np.hypot(pts[:, 0] - cen[0],
+                                     pts[:, 1] - cen[1])))
+    if not np.isfinite(r_med) or r_med <= 0:
+        return None
+    best = None
+    for _ in range(int(n_iter)):
+        idx = rng.choice(n, 3, replace=False)
+        c = _circle_3pts(pts[idx[0]], pts[idx[1]], pts[idx[2]])
+        if c is None:
+            continue
+        cx, cy, r = c
+        if r < 0.3 * r_med or r > 3.0 * r_med:
+            continue
+        dist = np.abs(np.hypot(pts[:, 0] - cx, pts[:, 1] - cy) - r)
+        inl = int((dist <= thresh_px).sum())
+        if best is None or inl > best[3]:
+            best = (cx, cy, r, inl)
+    if best is None:
+        return None
+    cx, cy, r, _n_inl = best
+    dist = np.abs(np.hypot(pts[:, 0] - cx, pts[:, 1] - cy) - r)
+    inl_pts = pts[dist <= thresh_px]
+    if len(inl_pts) >= 3:
+        try:
+            d_refit = fit_kasa(inl_pts)
+            if d_refit is not None and np.isfinite(d_refit) and d_refit > 0:
+                return float(d_refit)
+        except Exception:
+            pass
+    return 2.0 * float(r)
 
 
 # ---------------------------------------------------------------------------
@@ -1194,38 +1312,100 @@ class SRSession:
 # Ukur + ringkas
 # ---------------------------------------------------------------------------
 def measure_crops(crops_gray, scale, mmpp):
-    """MIC tiap crop + metrik citra per lubang. Kembalikan
-    (measured, metrics): measured = {lid: (d_mm_atau_None, status)},
-    metrics = {lid: dict metrik citra (px asli)}. mmpp_eff = mmpp /
-    scale (d_px di gambar x4 dibagi 4)."""
+    """MIC + Kasa + RANSAC tiap crop + metrik citra per lubang.
+    Kembalikan (measured, metrics, fits):
+    measured = {lid: (d_mm_atau_None, status)} — MIC (utama, seperti dulu);
+    fits = {lid: {"kasa": d_mm_atau_None, "ransac": d_mm_atau_None}}.
+    Mask di-segmentasi SEKALI per crop (segment_hole_mask) lalu dipakai
+    bertiga: MIC dari mask, Kasa/RANSAC dari kontur mask yang sama —
+    tidak ada segmentasi ganda, tidak ada pembatasan pemilihan tepi
+    (semua titik kontur dipakai). Ambang inlier RANSAC di-scale:
+    1,0 px x scale (4,0 px di skala 4) supaya pemilihan tepi tidak
+    jadi lebih ketat dari skala 1. mmpp_eff = mmpp / scale."""
     mmpp_eff = mmpp / float(scale)
     res = {}
     metrics = {}
+    fits = {}
     for lid in LIDS:
         crop = crops_gray.get(lid)
         if crop is None:
             res[lid] = (None, "crop-hilang")
             metrics[lid] = {}
+            fits[lid] = {"kasa": None, "ransac": None}
             continue
-        try:
-            out = measure_hole_mic(crop, scale=float(scale))
-        except Exception as exc:  # noqa: BLE001
-            res[lid] = (None, f"mic-error: {exc}")
-            metrics[lid] = {}
-            continue
-        if "diameter_px" in out and math.isfinite(out["diameter_px"]):
-            res[lid] = (float(out["diameter_px"]) * mmpp_eff, "ok")
-        else:
-            res[lid] = (None, f"mic-gagal: {out.get('error', '?')}")
-        # Metrik citra (tidak fatal bila gagal — CSV diisi '').
         try:
             gray = (cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
                     if crop.ndim == 3 else crop)
+            mask = segment_hole_mask(gray, scale=float(scale))
+        except Exception as exc:  # noqa: BLE001
+            res[lid] = (None, f"segmentasi-error: {exc}")
+            metrics[lid] = {}
+            fits[lid] = {"kasa": None, "ransac": None}
+            continue
+        if mask is None:
+            res[lid] = (None, "mic-gagal: Hole silhouette not found in ROI.")
+            metrics[lid] = {}
+            fits[lid] = {"kasa": None, "ransac": None}
+            continue
+        # MIC dari mask.
+        mic = None
+        mic_err = None
+        try:
+            mic = maximum_inscribed_circle(mask)
+        except Exception as exc:  # noqa: BLE001
+            mic_err = f"mic-error: {exc}"
+        if mic is not None:
+            res[lid] = (float(2.0 * mic[2]) * mmpp_eff, "ok")
+        else:
+            res[lid] = (None, mic_err or
+                        "mic-gagal: MIC computation failed.")
+        # Kasa + RANSAC dari kontur mask yang sama.
+        d_kasa = d_ransac = None
+        try:
+            cont = largest_contour(mask)
+            pts = contour_points(cont)
+            if pts is not None and len(pts) >= 3:
+                d = fit_kasa(pts)
+                if d is not None and math.isfinite(d) and d > 0:
+                    d_kasa = float(d) * mmpp_eff
+                d = fit_ransac(pts, thresh_px=1.0 * float(scale))
+                if d is not None and math.isfinite(d) and d > 0:
+                    d_ransac = float(d) * mmpp_eff
+        except Exception:
+            pass
+        fits[lid] = {"kasa": d_kasa, "ransac": d_ransac}
+        # Metrik citra (tidak fatal bila gagal — CSV diisi '').
+        try:
             metrics[lid] = hole_image_metrics(gray, float(scale),
                                               GT_VMS[lid], mmpp)
         except Exception:
             metrics[lid] = {}
-    return res, metrics
+    return res, metrics, fits
+
+
+def summarize_fits(fits):
+    """Statistik per fit (kasa/ransac) dari {lid: {fit: d_mm}}.
+    Kembalikan {fit: {bias, mae, lolos, n_ukur}}."""
+    out = {}
+    for fit in ("kasa", "ransac"):
+        errs, lolos = [], 0
+        for lid in LIDS:
+            d_mm = (fits or {}).get(lid, {}).get(fit)
+            gt = GT_VMS[lid]
+            if d_mm is None or not math.isfinite(d_mm):
+                continue
+            err = d_mm - gt
+            errs.append(err)
+            if abs(err) <= tol(gt):
+                lolos += 1
+        if not errs:
+            out[fit] = {"bias": None, "mae": None, "lolos": 0, "n_ukur": 0}
+        else:
+            arr = np.array(errs, dtype=float)
+            out[fit] = {"bias": float(arr.mean()),
+                        "mae": float(np.abs(arr).mean()),
+                        "lolos": int(lolos), "n_ukur": int(len(arr))}
+    return out
 
 
 def summarize(measured):
@@ -1256,7 +1436,8 @@ def _fmt(x, nd=4):
     return "" if x is None else f"{x:.{nd}f}"
 
 
-def print_model_table(photo_file, model, measured, summ, lolos_raw):
+def print_model_table(photo_file, model, measured, summ, lolos_raw,
+                      summ_fits=None):
     """Tabel per lubang + ringkasan satu model ke console."""
     print(f"\n=== {model.upper()} (x{SR_SCALE if model != 'raw' else 1}) "
           f"— {photo_file} ===")
@@ -1285,6 +1466,12 @@ def print_model_table(photo_file, model, measured, summ, lolos_raw):
     print(f"RINGKASAN {model.upper()}: bias {summ['bias']:+.4f} mm | "
           f"MAE {summ['mae']:.4f} | SD {summ['sd']:.4f} | "
           f"MaxAE {summ['maxae']:.4f} | lolos {summ['lolos']}/11{kata}")
+    if summ_fits:
+        for fit in ("kasa", "ransac"):
+            sf = summ_fits.get(fit, {})
+            if sf.get("bias") is not None:
+                print(f"  {fit.upper()}: bias {sf['bias']:+.4f} mm | "
+                      f"MAE {sf['mae']:.4f} | lolos {sf['lolos']}/11")
 
 
 # ---------------------------------------------------------------------------
@@ -1315,17 +1502,23 @@ def _metric_row(metrics, lid):
 
 def append_csv(csv_path, photo_file, model, scale, measured, summ,
                lolos_raw, seconds, status="ok", catatan="", res=None,
-               metrics=None):
+               metrics=None, fits=None, summ_fits=None):
     """Tulis 11 baris detail + 1 baris ringkasan (append; header hanya
     bila file baru/kosong). Resource (CPU/GPU/RAM) dicatat di baris
     RINGKASAN saja; baris per lubang dikosongkan. Metrik citra per
-    lubang dicatat di baris per lubang."""
+    lubang dicatat di baris per lubang. fits = {lid: {kasa, ransac}}
+    (d_mm) dan summ_fits = {fit: {bias, mae, lolos}} ditulis ke kolom
+    d_mm_kasa/err_mm_kasa/d_mm_ransac/err_mm_ransac (per lubang) dan
+    bias_kasa/mae_kasa/lolos_kasa/bias_ransac/mae_ransac/lolos_ransac
+    (baris RINGKASAN)."""
     need_header = (not os.path.isfile(csv_path)
                    or os.path.getsize(csv_path) == 0)
     delta = (summ["lolos"] - lolos_raw
              if (summ["lolos"] is not None and lolos_raw is not None)
              else "")
     res = res or {}
+    fits = fits or {}
+    summ_fits = summ_fits or {}
     with open(csv_path, "a", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
         if need_header:
@@ -1334,6 +1527,7 @@ def append_csv(csv_path, photo_file, model, scale, measured, summ,
             d_mm, st = measured.get(lid, (None, "?"))
             gt = GT_VMS[lid]
             mrow = _metric_row(metrics, lid)
+            frow = _fit_row(fits, lid, gt)
             if d_mm is None:
                 w.writerow({"photo_file": photo_file, "model": model,
                             "scale": scale, "hole_id": lid, "d_mm": "",
@@ -1346,7 +1540,7 @@ def append_csv(csv_path, photo_file, model, scale, measured, summ,
                             "gpu_mem_total_MB": "", "gpu_util_pct": "",
                             "cpu_pct": "", "ram_used_MB": "",
                             "ram_total_MB": "", "proc_rss_MB": "",
-                            **mrow})
+                            **mrow, **frow})
             else:
                 err = d_mm - gt
                 w.writerow({"photo_file": photo_file, "model": model,
@@ -1362,7 +1556,8 @@ def append_csv(csv_path, photo_file, model, scale, measured, summ,
                             "gpu_mem_total_MB": "", "gpu_util_pct": "",
                             "cpu_pct": "", "ram_used_MB": "",
                             "ram_total_MB": "", "proc_rss_MB": "",
-                            **mrow})
+                            **mrow, **frow})
+        sf = {f: summ_fits.get(f, {}) for f in ("kasa", "ransac")}
         w.writerow({"photo_file": photo_file, "model": model, "scale": scale,
                     "hole_id": "RINGKASAN", "d_mm": "", "gt_mm": "",
                     "err_mm": "", "pass": "",
@@ -1379,7 +1574,25 @@ def append_csv(csv_path, photo_file, model, scale, measured, summ,
                     "cpu_pct": _res_str(res, "cpu_pct"),
                     "ram_used_MB": _res_str(res, "ram_used_MB"),
                     "ram_total_MB": _res_str(res, "ram_total_MB"),
-                    "proc_rss_MB": _res_str(res, "proc_rss_MB")})
+                    "proc_rss_MB": _res_str(res, "proc_rss_MB"),
+                    "bias_kasa": _fmt(sf["kasa"].get("bias")),
+                    "mae_kasa": _fmt(sf["kasa"].get("mae")),
+                    "lolos_kasa": sf["kasa"].get("lolos", ""),
+                    "bias_ransac": _fmt(sf["ransac"].get("bias")),
+                    "mae_ransac": _fmt(sf["ransac"].get("mae")),
+                    "lolos_ransac": sf["ransac"].get("lolos", "")})
+
+
+def _fit_row(fits, lid, gt):
+    """Satu baris kolom fit (kasa/ransac) untuk satu lubang."""
+    out = {"d_mm_kasa": "", "err_mm_kasa": "",
+           "d_mm_ransac": "", "err_mm_ransac": ""}
+    for fit in ("kasa", "ransac"):
+        d = (fits or {}).get(lid, {}).get(fit)
+        if d is not None and math.isfinite(d):
+            out[f"d_mm_{fit}"] = f"{d:.4f}"
+            out[f"err_mm_{fit}"] = f"{d - gt:+.4f}"
+    return out
 
 
 def append_skip_row(csv_path, photo_file, model, reason, seconds=0.0,
@@ -1609,23 +1822,27 @@ def run_batch(args, _alarm):
         for photo_path, photo_file, mmpp, crops, need in staged:
             t_p = time.time()
             if "raw" in need:
-                measured, metrics = measure_crops(crops, 1.0, mmpp)
+                measured, metrics, fits = measure_crops(crops, 1.0, mmpp)
                 summ = summarize(measured)
+                summ_fits = summarize_fits(fits)
                 lolos_raw[photo_file] = summ["lolos"]
                 res_raw = resource_snapshot()
                 append_csv(out_csv, photo_file, "raw", 1, measured, summ,
                            None, round(time.time() - t_p, 1), res=res_raw,
-                           metrics=metrics)
+                           metrics=metrics, fits=fits, summ_fits=summ_fits)
             if "bicubic" in need:
                 up = {lid: cv2.resize(g, None, fx=SR_SCALE, fy=SR_SCALE,
                                       interpolation=cv2.INTER_CUBIC)
                       for lid, g in crops.items()}
-                measured_b, metrics_b = measure_crops(up, float(SR_SCALE), mmpp)
+                measured_b, metrics_b, fits_b = measure_crops(
+                    up, float(SR_SCALE), mmpp)
                 summ_b = summarize(measured_b)
+                summ_fits_b = summarize_fits(fits_b)
                 append_csv(out_csv, photo_file, "bicubic", SR_SCALE,
                            measured_b, summ_b, lolos_raw.get(photo_file),
                            round(time.time() - t_p, 1),
-                           res=resource_snapshot(), metrics=metrics_b)
+                           res=resource_snapshot(), metrics=metrics_b,
+                           fits=fits_b, summ_fits=summ_fits_b)
                 _save_sr_crops(getattr(args, "save_sr_dir", None),
                                photo_file, "bicubic", up)
                 del up
@@ -1658,12 +1875,15 @@ def run_batch(args, _alarm):
                                     res=resource_snapshot())
                     n_fail += 1
                     continue
-                measured, metrics = measure_crops(up_gray, float(SR_SCALE), mmpp)
+                measured, metrics, fits = measure_crops(
+                    up_gray, float(SR_SCALE), mmpp)
                 summ = summarize(measured)
+                summ_fits = summarize_fits(fits)
                 append_csv(out_csv, photo_file, m, SR_SCALE, measured, summ,
                            lolos_raw.get(photo_file),
                            round(time.time() - t_p, 1),
-                           res=resource_snapshot(), metrics=metrics)
+                           res=resource_snapshot(), metrics=metrics,
+                           fits=fits, summ_fits=summ_fits)
                 # Simpan crop SR buat inspeksi visual (--save-sr-dir).
                 _save_sr_crops(getattr(args, "save_sr_dir", None),
                                photo_file, m, up_gray)
@@ -1875,15 +2095,18 @@ def main():
             t_m = time.time()
             try:
                 if m == "raw":
-                    measured, metrics = measure_crops(crops, 1.0, mmpp)
+                    measured, metrics, fits = measure_crops(crops, 1.0, mmpp)
                     summ = summarize(measured)
+                    summ_fits = summarize_fits(fits)
                     lolos_raw = summ["lolos"]
-                    print_model_table(photo_file, m, measured, summ, None)
+                    print_model_table(photo_file, m, measured, summ, None,
+                                      summ_fits)
                     res_m = resource_snapshot()
                     _print_res_line(m, res_m)
                     append_csv(out_csv, photo_file, m, 1, measured, summ,
                                None, round(time.time() - t_m, 1),
-                               res=res_m, metrics=metrics)
+                               res=res_m, metrics=metrics, fits=fits,
+                               summ_fits=summ_fits)
                     results[m] = (measured, summ)
                 elif m == "bicubic":
                     try:
@@ -1898,16 +2121,18 @@ def main():
                             out_csv, photo_file, m, f"bicubic gagal: {exc}",
                             round(time.time() - t_m, 1), res=res_m)
                         continue
-                    measured, metrics = measure_crops(up, float(SR_SCALE),
-                                                      mmpp)
+                    measured, metrics, fits = measure_crops(
+                        up, float(SR_SCALE), mmpp)
                     summ = summarize(measured)
+                    summ_fits = summarize_fits(fits)
                     print_model_table(photo_file, m, measured, summ,
-                                      lolos_raw)
+                                      lolos_raw, summ_fits)
                     res_m = resource_snapshot()
                     _print_res_line(m, res_m)
                     append_csv(out_csv, photo_file, m, SR_SCALE, measured,
                                summ, lolos_raw, round(time.time() - t_m, 1),
-                               res=res_m, metrics=metrics)
+                               res=res_m, metrics=metrics, fits=fits,
+                               summ_fits=summ_fits)
                     _save_sr_crops(args.save_sr_dir, photo_file, m, up)
                     results[m] = (measured, summ)
                 else:
@@ -1922,16 +2147,18 @@ def main():
                                         res=res_m)
                         continue
                     print(f"\n[{m.upper()} via {info}]")
-                    measured, metrics = measure_crops(up_gray,
-                                                      float(SR_SCALE), mmpp)
+                    measured, metrics, fits = measure_crops(
+                        up_gray, float(SR_SCALE), mmpp)
                     summ = summarize(measured)
+                    summ_fits = summarize_fits(fits)
                     print_model_table(photo_file, m, measured, summ,
-                                      lolos_raw)
+                                      lolos_raw, summ_fits)
                     res_m = resource_snapshot()
                     _print_res_line(m, res_m)
                     append_csv(out_csv, photo_file, m, SR_SCALE, measured,
                                summ, lolos_raw, round(time.time() - t_m, 1),
-                               res=res_m, metrics=metrics)
+                               res=res_m, metrics=metrics, fits=fits,
+                               summ_fits=summ_fits)
                     _save_sr_crops(args.save_sr_dir, photo_file, m, up_gray)
                     results[m] = (measured, summ)
             except Exception as exc:  # noqa: BLE001
