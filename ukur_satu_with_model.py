@@ -1411,6 +1411,18 @@ def append_skip_row(csv_path, photo_file, model, reason, seconds=0.0,
 # ---------------------------------------------------------------------------
 # MODE BATCH — banyak foto, bobot dimuat SEKALI
 # ---------------------------------------------------------------------------
+def _save_sr_crops(save_dir, photo_file, model, up_gray):
+    """Simpan crop hasil SR (x4, gray) sebagai JPG buat inspeksi visual.
+    Nama: <foto>__<lubang>_<model>.jpg. Dipakai --save-sr-dir."""
+    if not save_dir or not up_gray:
+        return
+    os.makedirs(save_dir, exist_ok=True)
+    base = os.path.splitext(photo_file)[0]
+    for lid, g in up_gray.items():
+        p = os.path.join(save_dir, f"{base}__{lid}_{model}.jpg")
+        cv2.imwrite(p, g, [cv2.IMWRITE_JPEG_QUALITY, 92])
+
+
 def _collect_batch_photos(args):
     """Daftar path foto untuk mode batch. Kembalikan list path (urut)."""
     photos = []
@@ -1498,6 +1510,17 @@ def run_batch(args, _alarm):
     if not photos:
         print("Tidak ada foto: periksa --input-dir / --list / --photo-dir.")
         return 2
+    n_total = len(photos)
+    if args.sample is not None:
+        import random
+        rng = random.Random(args.seed)
+        if args.sample < n_total:
+            photos = rng.sample(photos, args.sample)
+            print(f"--sample: {args.sample} foto acak dari {n_total} "
+                  f"(seed {args.seed}).")
+        else:
+            print(f"--sample {args.sample} >= jumlah foto ({n_total}): "
+                  "semua foto dipakai.")
     out_csv = args.output
     if not out_csv:
         tag = os.path.splitext(os.path.basename(
@@ -1603,6 +1626,8 @@ def run_batch(args, _alarm):
                            measured_b, summ_b, lolos_raw.get(photo_file),
                            round(time.time() - t_p, 1),
                            res=resource_snapshot(), metrics=metrics_b)
+                _save_sr_crops(getattr(args, "save_sr_dir", None),
+                               photo_file, "bicubic", up)
                 del up
             for m in sessions:
                 if m in need:
@@ -1639,6 +1664,9 @@ def run_batch(args, _alarm):
                            lolos_raw.get(photo_file),
                            round(time.time() - t_p, 1),
                            res=resource_snapshot(), metrics=metrics)
+                # Simpan crop SR buat inspeksi visual (--save-sr-dir).
+                _save_sr_crops(getattr(args, "save_sr_dir", None),
+                               photo_file, m, up_gray)
                 n_ok += 1
             del up_map
         # Bebaskan RAM chunk ini sebelum chunk berikut (anti OOM).
@@ -1710,6 +1738,18 @@ def main():
                          "chunk diproses tuntas lalu dibuang dari RAM. "
                          "Turunkan (mis. 20) bila RAM/VRAM masih mepet; "
                          "naikkan bila RAM lega. Anti OOM 6 Des 2026.")
+    ap.add_argument("--sample", type=int, default=None,
+                    help="mode batch: hanya ambil N foto ACAK dari daftar "
+                         "(uji jalan / smoke test; pakai --seed supaya "
+                         "acaknya bisa diulang)")
+    ap.add_argument("--seed", type=int, default=0,
+                    help="benih acak untuk --sample (default 0)")
+    ap.add_argument("--save-sr-dir", default=None,
+                    help="simpan crop hasil SR (x4) sebagai JPG "
+                         "(<foto>__<lubang>_<model>.jpg) ke folder ini — "
+                         "buat inspeksi visual tepi hasil SR. Tanpa ini, "
+                         "crop SR hanya dipakai ukur lalu dibuang (itu "
+                         "sebabnya dulu tidak ada file hasil SR).")
     ap.add_argument("--resume", action="store_true",
                     help="lewati foto yang sudah ada di CSV output "
                          "(photo_file + model) — lanjut run yang terputus")
@@ -1868,6 +1908,7 @@ def main():
                     append_csv(out_csv, photo_file, m, SR_SCALE, measured,
                                summ, lolos_raw, round(time.time() - t_m, 1),
                                res=res_m, metrics=metrics)
+                    _save_sr_crops(args.save_sr_dir, photo_file, m, up)
                     results[m] = (measured, summ)
                 else:
                     up_gray, info = upscale_model(
@@ -1891,6 +1932,7 @@ def main():
                     append_csv(out_csv, photo_file, m, SR_SCALE, measured,
                                summ, lolos_raw, round(time.time() - t_m, 1),
                                res=res_m, metrics=metrics)
+                    _save_sr_crops(args.save_sr_dir, photo_file, m, up_gray)
                     results[m] = (measured, summ)
             except Exception as exc:  # noqa: BLE001
                 print(f"\n=== {m.upper()} GAGAL (tidak menghentikan run): "
