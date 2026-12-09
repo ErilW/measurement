@@ -5,8 +5,18 @@ EDSR pengecualian: script mandiri (edsr_script.py), dipakai apa adanya."""
 import os
 
 ENGINE = os.path.dirname(os.path.abspath(__file__))
-SNIPPETS = {'SwinIR': '_model_swinir.py', 'RCAN': '_model_rcan.py',
-            'HAT': '_model_hat.py', 'Real-ESRGAN': '_model_realesrgan.py'}
+SNIPPETS = {
+    'SwinIR': '_model_swinir.py',
+    'SwinIR-DIV2K': '_model_swinir_div2k.py',
+    'RCAN': '_model_rcan.py',
+    'HAT': '_model_hat.py',
+    'Real-ESRGAN': '_model_realesrgan.py',
+    'SAFMN': '_model_safmn.py',
+    'SRFormer': '_model_srformer.py',
+    'SPSR': '_model_spsr.py',
+    'BSRGAN': '_model_bsrgan.py',
+    'ESRGAN': '_model_esrgan.py',
+}
 
 
 def assemble(model):

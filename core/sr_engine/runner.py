@@ -25,7 +25,10 @@ import numpy as np
 
 from . import build as _build
 
-MODELS = ["EDSR", "SwinIR", "RCAN", "HAT", "Real-ESRGAN"]
+MODELS = [
+    "EDSR", "SwinIR", "SwinIR-DIV2K", "RCAN", "HAT", "Real-ESRGAN",
+    "SAFMN", "SRFormer", "SPSR", "BSRGAN", "ESRGAN",
+]
 _ENGINE_DIR = Path(__file__).resolve().parent
 
 # Satu-satunya pengaman konkurensi engine. Semua pemakaian engine

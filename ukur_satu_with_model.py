@@ -100,7 +100,12 @@ CLEAN_TIERS = {"edsr": ("EDSR", "baseline"),
                "realesrgan": ("Real-ESRGAN", "")}
 CSV_COLUMNS = ["photo_file", "model", "scale", "hole_id", "d_mm", "gt_mm",
                "err_mm", "pass", "bias", "mae", "sd", "maxae", "lolos",
-               "lolos_raw", "delta_lolos", "status", "seconds", "catatan",
+               "lolos_raw", "delta_lolos", "status", "seconds",
+               # BARU (7 Des 2026, perintah Eril): waktu inference SR per
+               # foto (upscale_s) dan per lubang (upscale_s_per_hole =
+               # upscale_s / jumlah crop). Diisi untuk model SR; RAW/Bicubic
+               # kosong (tidak ada inference model).
+               "upscale_s", "upscale_s_per_hole", "catatan",
                "gpu_name", "gpu_mem_used_MB", "gpu_mem_total_MB",
                "gpu_util_pct", "cpu_pct", "ram_used_MB", "ram_total_MB",
                "proc_rss_MB",
@@ -1138,6 +1143,10 @@ class SRSession:
         self.dev = None
         self.via = None
         self.load_error = ""
+        # BARU (7 Des 2026): waktu inference SR per foto (detik), diisi
+        # upscale_photos() — {photo_id: seconds}. Jalur UI (batch):
+        # waktu batch dibagi jumlah foto dalam batch (rata-rata per foto).
+        self.upscale_s = {}
 
         def _load_clean():
             name, tier = CLEAN_TIERS[model_key]
@@ -1193,6 +1202,7 @@ class SRSession:
             from src import sr  # noqa: PLC0415
             name, tier = CLEAN_TIERS[self.model_key]
             for pid, crops_gray in photo_crops:
+                t_up = time.time()
                 crops_bgr = {lid: cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)
                              for lid, g in crops_gray.items()}
                 res = {}
@@ -1207,14 +1217,17 @@ class SRSession:
                 if not res:
                     out[pid] = (None, "skripsi-clean: semua crop gagal: "
                                 + "; ".join(errors))
+                    self.upscale_s[pid] = round(time.time() - t_up, 3)
                     continue
                 gray_out = {lid: cv2.cvtColor(b, cv2.COLOR_BGR2GRAY)
                             for lid, b in res.items()}
                 out[pid] = (gray_out, "skripsi-clean")
+                self.upscale_s[pid] = round(time.time() - t_up, 3)
             return out
         # UI engine: gabung crop beberapa foto per panggilan.
         for i in range(0, len(photo_crops), self.batch_size):
             chunk = photo_crops[i:i + self.batch_size]
+            t_batch = time.time()
             combined = {}
             for pid, crops_gray in chunk:
                 for lid, g in crops_gray.items():
@@ -1227,7 +1240,11 @@ class SRSession:
             except Exception as exc:  # noqa: BLE001
                 for pid, _c in chunk:
                     out[pid] = (None, f"UI gagal: {exc}")
+                    self.upscale_s[pid] = round(time.time() - t_batch, 3)
                 continue
+            dt_batch = time.time() - t_batch
+            for pid, _c in chunk:
+                self.upscale_s[pid] = round(dt_batch / max(len(chunk), 1), 3)
             for pid, _c in chunk:
                 gray_out = {}
                 for lid in LIDS:
@@ -1468,7 +1485,7 @@ def _metric_row(metrics, lid):
 def append_csv(csv_path, photo_file, model, scale, measured, summ,
                lolos_raw, seconds, status="ok", catatan="", res=None,
                metrics=None, fits=None, summ_fits=None, edge="otsu",
-               seg_params=None):
+               seg_params=None, upscale_s=None, n_holes=11):
     """Tulis 11 baris detail + 1 baris ringkasan (append; header hanya
     bila file baru/kosong). Resource (CPU/GPU/RAM) dicatat di baris
     RINGKASAN saja; baris per lubang dikosongkan. Metrik citra per
@@ -1487,6 +1504,10 @@ def append_csv(csv_path, photo_file, model, scale, measured, summ,
     fits = fits or {}
     summ_fits = summ_fits or {}
     seg = _seg_row(edge, seg_params)
+    # Waktu inference SR per foto / per lubang (BARU 7 Des 2026).
+    up_s = (f"{upscale_s:.3f}" if upscale_s is not None else "")
+    up_ph = (f"{upscale_s / max(n_holes, 1):.4f}"
+             if upscale_s is not None else "")
     with open(csv_path, "a", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
         if need_header:
@@ -1503,7 +1524,9 @@ def append_csv(csv_path, photo_file, model, scale, measured, summ,
                             "pass": 0, "bias": "", "mae": "", "sd": "",
                             "maxae": "", "lolos": "", "lolos_raw": "",
                             "delta_lolos": "", "status": st,
-                            "seconds": seconds, "catatan": catatan,
+                            "seconds": seconds, "upscale_s": up_s,
+                            "upscale_s_per_hole": up_ph,
+                            "catatan": catatan,
                             "gpu_name": "", "gpu_mem_used_MB": "",
                             "gpu_mem_total_MB": "", "gpu_util_pct": "",
                             "cpu_pct": "", "ram_used_MB": "",
@@ -1519,6 +1542,8 @@ def append_csv(csv_path, photo_file, model, scale, measured, summ,
                             "bias": "", "mae": "", "sd": "", "maxae": "",
                             "lolos": "", "lolos_raw": "", "delta_lolos": "",
                             "status": "ok", "seconds": seconds,
+                            "upscale_s": up_s,
+                            "upscale_s_per_hole": up_ph,
                             "catatan": catatan,
                             "gpu_name": "", "gpu_mem_used_MB": "",
                             "gpu_mem_total_MB": "", "gpu_util_pct": "",
@@ -1534,7 +1559,8 @@ def append_csv(csv_path, photo_file, model, scale, measured, summ,
                     "lolos": summ["lolos"],
                     "lolos_raw": lolos_raw if lolos_raw is not None else "",
                     "delta_lolos": delta, "status": status,
-                    "seconds": seconds, "catatan": catatan,
+                    "seconds": seconds, "upscale_s": up_s,
+                    "upscale_s_per_hole": up_ph, "catatan": catatan,
                     "gpu_name": _res_str(res, "gpu_name"),
                     "gpu_mem_used_MB": _res_str(res, "gpu_mem_used_MB"),
                     "gpu_mem_total_MB": _res_str(res, "gpu_mem_total_MB"),
@@ -1879,7 +1905,9 @@ def run_batch(args, _alarm):
                            round(time.time() - t_p, 1),
                            res=resource_snapshot(), metrics=metrics,
                            fits=fits, summ_fits=summ_fits, edge=edge,
-                           seg_params=seg_params)
+                           seg_params=seg_params,
+                           upscale_s=sess.upscale_s.get(photo_file),
+                           n_holes=len(crops))
                 # Simpan crop SR buat inspeksi visual (--save-sr-dir).
                 _save_sr_crops(getattr(args, "save_sr_dir", None),
                                photo_file, m, up_gray,

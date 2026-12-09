@@ -150,7 +150,7 @@ FRAME_HEIGHT = 2160
 # subset lewat CLI (--resolutions 2K / --resolutions 2K,720,1080) atau
 # dengan mengedit daftar ini. File TANPA tag resolusi dianggap 4K.
 # (lebar, tinggi, tag) — tag dipakai di nama file dan kolom log.
-RESOLUTIONS = [(3840, 2160, "4K"), (2560, 1440, "2K"),
+RESOLUTIONS = [(3840, 2160, "4K"), 
                (1920, 1080, "1080"), (1280, 720, "720")]
 RESOLUTION_BY_TAG = {tag.upper(): (w, h, tag) for w, h, tag in RESOLUTIONS}
 
@@ -190,11 +190,11 @@ CROP_FACTOR = 3.1  # sisi crop = 3.1 * diameter px lubang
 # (Dulu -13; diubah 5 Des 2026 atas perintah Eril 02:05 WIB: foto e-10
 # sudah "literally nothing" — gelap total, tidak ada gunanya difoto.)
 EXPOSURE_START = -1
-EXPOSURE_MIN = -9
+EXPOSURE_MIN = -6
 
 # Sweep focus (peak-find adaptif — angka 450 hanya titik awal, BUKAN patokan
 # range; range ketemu dari sweep, dibatasi FOCUS_MIN..FOCUS_MAX).
-FOCUS_CENTER = 450
+FOCUS_CENTER = 470
 FOCUS_STEP = 2
 FOCUS_MIN = 0
 FOCUS_MAX = 1000
